@@ -4,6 +4,10 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
+- Add upcoming user-visible changes here before tagging a release.
+
+## 0.2.0.2 - 2026-12-05
+
 ### Changed
 - The page buttons on the left are filled instead of outlined, as in the .NET app, and the Performance tiles no longer have borders.
 
