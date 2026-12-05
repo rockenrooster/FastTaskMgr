@@ -57,7 +57,9 @@ pub fn paint_buffered(hwnd: HWND, back: u32, mut draw: impl FnMut(&mut Surface))
         let Ok(mut canvas) = canvas.try_borrow_mut() else {
             return; // painting re-entered (cannot happen in practice); skip rather than panic
         };
-        let strip = ((STRIP_PIXELS / width as usize) as i32).clamp(16, bottom - top);
+        // At least 16 rows per strip, but never more than the dirty area, which can be shorter
+        // (clamp would panic on a dirty area under 16 rows).
+        let strip = ((STRIP_PIXELS / width as usize) as i32).max(16).min(bottom - top);
         if !canvas.ensure(width, strip) {
             return;
         }
