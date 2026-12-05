@@ -5,10 +5,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function RunDotnet {
-    & dotnet @args
+function RunCargo {
+    & cargo @args
     if ($LASTEXITCODE -ne 0) {
-        throw "dotnet $($args -join ' ') failed"
+        throw "cargo $($args -join ' ') failed"
     }
 }
 
@@ -79,9 +79,13 @@ function Write-SignedUpdateManifest {
     }
 }
 
-$csprojPath = Join-Path $PSScriptRoot "src\FastTaskMgr\FastTaskMgr.csproj"
+$rustDir = Join-Path $PSScriptRoot "rust"
+$versionPath = Join-Path $rustDir "VERSION"
 $innoScript = Join-Path $PSScriptRoot "installer\FastTaskMgr.iss"
-$content = Get-Content $csprojPath -Raw
+$current = (Get-Content $versionPath -Raw).Trim()
+if ($current -notmatch '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
+    throw "rust\VERSION must be x.y.z.w"
+}
 
 if ($Version) {
     if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
@@ -89,28 +93,30 @@ if ($Version) {
     }
     $newVersion = $Version
 }
-elseif ($content -match '<AssemblyVersion>(\d+)\.(\d+)\.(\d+)\.(\d+)</AssemblyVersion>') {
-    if ($NoIncrement) {
-        $newVersion = "$($matches[1]).$($matches[2]).$($matches[3]).$($matches[4])"
-    }
-    else {
-        $newVersion = "$($matches[1]).$($matches[2]).$($matches[3]).$([int]$matches[4] + 1)"
-    }
+elseif ($NoIncrement) {
+    $newVersion = $current
 }
 else {
-    throw "AssemblyVersion not found in $csprojPath"
+    $newVersion = "$($matches[1]).$($matches[2]).$($matches[3]).$([int]$matches[4] + 1)"
 }
 
-$content = $content -replace '<AssemblyVersion>.*?</AssemblyVersion>', "<AssemblyVersion>$newVersion</AssemblyVersion>"
-$content = $content -replace '<FileVersion>.*?</FileVersion>', "<FileVersion>$newVersion</FileVersion>"
-Set-Content $csprojPath -Value $content -NoNewline
+# The executable's version resource and update checks read this file at build time.
+Set-Content $versionPath -Value $newVersion
 
-$publishDir = Join-Path $PSScriptRoot "src\FastTaskMgr\obj\script-publish"
+RunCargo build --release --locked --manifest-path (Join-Path $rustDir "Cargo.toml") -p ftm-app
+$builtExe = Join-Path $rustDir "target\release\FastTaskMgr.exe"
+
+# A GUI executable does not block the shell, so wait for the check explicitly.
+$check = Start-Process $builtExe -ArgumentList "--self-check" -NoNewWindow -Wait -PassThru
+if ($check.ExitCode -ne 0) {
+    throw "FastTaskMgr.exe --self-check failed with exit code $($check.ExitCode)"
+}
+
+$publishDir = Join-Path $rustDir "target\publish"
 $artifactDir = Join-Path $PSScriptRoot "artifacts"
 Remove-Item $publishDir -Recurse -Force -ErrorAction SilentlyContinue
-
-RunDotnet clean $csprojPath -c Release
-RunDotnet publish $csprojPath -c Release -r win-x64 --self-contained false -o $publishDir /p:PublishSingleFile=true /p:PublishReadyToRun=true
+New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
+Copy-Item $builtExe $publishDir
 
 $publishExe = Join-Path $publishDir "FastTaskMgr.exe"
 $artifactExe = Join-Path $artifactDir "FastTaskMgr.exe"
@@ -121,8 +127,6 @@ $setupManifest = Join-Path $artifactDir "FastTaskMgr-Setup.exe.manifest.json"
 $setupManifestSig = Join-Path $artifactDir "FastTaskMgr-Setup.exe.manifest.sig"
 
 New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
-Remove-Item (Join-Path $artifactDir "FastTaskMgr-Setup.ps1") -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $artifactDir "FastTaskMgr-Setup.ps1.sha256") -Force -ErrorAction SilentlyContinue
 Remove-Item $setupManifest, $setupManifestSig -Force -ErrorAction SilentlyContinue
 try {
     Copy-Item $publishExe $artifactExe -Force -ErrorAction Stop

@@ -23,9 +23,14 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 10.0.x
+      - name: Install Rust
+        shell: pwsh
+        working-directory: rust
+        run: |
+          # The toolchain pinned in rust/rust-toolchain.toml; the runner already has rustup and MSVC.
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern 'channel = "([^"]+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal --target x86_64-pc-windows-msvc
+          rustc --version
 
       - name: Install Inno Setup
         shell: pwsh

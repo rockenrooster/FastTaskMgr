@@ -3,7 +3,7 @@
 #define AppVersion "0.0.0.0"
 #endif
 #ifndef SourceDir
-#define SourceDir "..\src\FastTaskMgr\obj\script-publish"
+#define SourceDir "..\rust\target\publish"
 #endif
 #ifndef OutputDir
 #define OutputDir "..\artifacts"
@@ -18,7 +18,7 @@ DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 OutputDir={#OutputDir}
 OutputBaseFilename=FastTaskMgr-Setup
-SetupIconFile=..\src\FastTaskMgr\Assets\FastTaskMgr.ico
+SetupIconFile=..\rust\crates\ftm-app\assets\FastTaskMgr.ico
 UninstallDisplayIcon={app}\FastTaskMgr.exe
 Compression=lzma2
 SolidCompression=yes

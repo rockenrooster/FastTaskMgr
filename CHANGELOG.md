@@ -4,7 +4,20 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
-- Add upcoming user-visible changes here before tagging a release.
+### Changed
+- FastTaskMgr is rewritten in Rust on plain Win32 and no longer needs the .NET Desktop Runtime. The download is a single 1.1 MB executable.
+- Starts about four times faster: the first complete window paints about 70 ms after launch instead of about 275 ms (on a 32-thread machine).
+- Uses about a seventh of the memory: about 7 MB private and 24 MB working set instead of 50 MB and 108 MB.
+- The Performance page uses about half the CPU it did. On the Processes page most of the remaining cost is the system's own process snapshot.
+- Performance data no longer goes through the Windows performance-counter library: disk activity comes from each disk's own counters, the CPU clock from the kernel, and GPU utilization and thermal zones from the counter sets directly. All of it is there from the first second, with no warm-up.
+- Graphs keep a fixed time axis with the newest sample on the right, like Task Manager, instead of stretching a short history across the graph.
+- The window follows each monitor's display scaling instead of being stretched by Windows on a monitor with a different scale.
+- Dark mode also covers the title bar, menus, scroll bars, list headers and drop-down lists.
+- The Performance sidebar can be resized by dragging the splitter.
+- Ctrl+F jumps to the search box, Esc clears it, and F5 refreshes the current page.
+- Startup apps have a right-click menu.
+### Fixed
+- Install FastTaskMgr is no longer offered when the latest release is older than the running copy.
 
 ## 0.1.0.46 - 2026-11-23
 
