@@ -696,6 +696,10 @@ impl WindowProc for MainWindow {
                 let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
                 // Clamped to the screen: at high scaling the minimum can exceed a small display.
                 info.ptMinTrackSize = POINT { x: metrics.px(MIN_WIDTH).min(work.right - work.left), y: metrics.px(MIN_HEIGHT).min(work.bottom - work.top) };
+                if dev::dpi_override().is_some() {
+                    // Checking another scale may need a window larger than this screen.
+                    info.ptMaxTrackSize = POINT { x: 8192, y: 8192 };
+                }
                 Some(0)
             }
             WM_DPICHANGED => {
