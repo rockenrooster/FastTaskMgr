@@ -165,12 +165,13 @@ pub fn draw(item: &DRAWITEMSTRUCT) {
             theme.hover
         } else if checked {
             theme.selected
-        } else if kind == ButtonKind::Nav as isize {
-            theme.back
         } else {
             theme.panel
         };
-        let border = if (hot || pressed) && !disabled {
+        // Navigation items stand out by their fill alone, as in the .NET app.
+        let border = if kind == ButtonKind::Nav as isize {
+            back
+        } else if (hot || pressed) && !disabled {
             theme.accent
         } else {
             theme.border

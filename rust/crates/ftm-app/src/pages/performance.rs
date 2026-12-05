@@ -362,8 +362,6 @@ impl PerformancePage {
                     theme.back
                 };
                 surface.fill(&tile, back);
-                // Bordered like the navigation buttons, with the accent on hover.
-                surface.frame(&tile, if state.hover == Some(position) { theme.accent } else { theme.border });
 
                 let tile_width = tile.right - tile.left;
                 let graph_width = (tile_width / 4).clamp(metrics.px(42), metrics.px(58));
