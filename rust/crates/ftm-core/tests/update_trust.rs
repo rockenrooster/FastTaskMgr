@@ -67,10 +67,17 @@ fn an_older_install_is_offered_the_published_release() {
 }
 
 #[test]
-fn this_build_treats_the_published_release_as_older_but_trusted() {
-    // 0.2.0.0 is newer than every .NET release, so nothing is offered, yet the signed
-    // installer is still recognised as trusted.
+fn this_build_is_not_offered_the_older_release() {
+    // 0.2.0.0 is newer than every .NET release: neither an update nor an install (which
+    // would be a downgrade) is offered.
     let result = update::check_release(&published_release(), Version([0, 2, 0, 0]), PUBLIC_KEY_PEM);
-    assert!(!result.is_update_available && !result.can_download && result.can_install);
+    assert!(!result.is_update_available && !result.can_download && !result.can_install);
     assert_eq!(result.message, "FastTaskMgr is up to date.");
+}
+
+#[test]
+fn the_same_version_may_install_itself() {
+    // A portable copy of the latest release can install the signed installer of the same version.
+    let result = update::check_release(&published_release(), Version([0, 1, 0, 46]), PUBLIC_KEY_PEM);
+    assert!(!result.is_update_available && !result.can_download && result.can_install);
 }

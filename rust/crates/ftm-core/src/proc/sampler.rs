@@ -183,7 +183,7 @@ pub fn push_priority_name(out: &mut String, base_priority: i32) {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SampleOptions {
     /// Resolve image paths (and, with `details`, the Details-page facts) for processes that
     /// do not have them yet. Off for the very first sample so the first paint is not held up

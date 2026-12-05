@@ -82,8 +82,8 @@ pub struct UpdateCheckResult {
     pub is_update_available: bool,
     /// A newer, trusted installer exists.
     pub can_download: bool,
-    /// The latest installer is trusted, whether or not it is newer. Lets a portable copy
-    /// install itself even when it is already current.
+    /// The latest installer is trusted and not older than this build. Lets a portable copy
+    /// install itself when it is already current, but never offers a downgrade.
     pub can_install: bool,
     pub release_url: Option<String>,
     pub asset_name: Option<String>,
@@ -229,7 +229,7 @@ pub fn check_release(fetch: &dyn Fetch, current: Version, public_key_pem: &str) 
                     result.asset_sha256 = Some(manifest.sha256.trim().to_lowercase());
                     result.download_url = Some(manifest.download_url);
                     result.asset_size_bytes = manifest.size_bytes;
-                    result.can_install = true;
+                    result.can_install = latest >= current;
                     result.can_download = is_update_available;
                     if is_update_available {
                         result.message = "Update available.".into();
@@ -686,8 +686,10 @@ mod tests {
         let result = Release::new().check("9.9.9.9");
         assert!(!result.is_update_available && !result.can_download && result.can_install);
         assert_eq!(result.message, "FastTaskMgr is up to date.");
+        // A build newer than the latest release is never offered a downgrade.
         let newer = Release::new().check("10.0");
-        assert!(!newer.is_update_available && newer.can_install);
+        assert!(!newer.is_update_available && !newer.can_download && !newer.can_install);
+        assert_eq!(newer.message, "FastTaskMgr is up to date.");
     }
 
     #[test]

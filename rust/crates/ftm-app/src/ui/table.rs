@@ -1,0 +1,579 @@
+//! The virtual table every list page uses: a system list view in owner-data mode whose rows
+//! are painted here with plain GDI.
+//!
+//! The list view's own (themed) row drawing costs several times more than the text output
+//! itself, so rows are drawn from the custom-draw notification and the default drawing is
+//! skipped. On refresh only the visible rows whose text changed are repainted: between
+//! ticks most rows are identical, and repainting them was the bulk of the UI thread's work.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{GetStockObject, InvalidateRect, SelectObject, SetTextColor, UpdateWindow, WHITE_BRUSH};
+use windows_sys::Win32::UI::Controls::{
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW,
+    HDM_SETITEMW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVHITTESTINFO, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED,
+    LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
+    LVM_INSERTCOLUMNW, LVM_SCROLL, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_KEYDOWN, LVN_ODFINDITEMW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, NMLISTVIEW,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, WM_MOUSELEAVE,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DELETE};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetScrollPos, SB_HORZ, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_SETREDRAW, WS_CHILD, WS_TABSTOP,
+    WS_VISIBLE,
+};
+use windows_sys::w;
+
+use super::gdi::{fill, fit_count, text_cell, wide_width};
+use super::theme::{ControlStyle, style_control};
+use super::win::{client_size, create_control, send, set_font, x_of, y_of};
+use crate::app::app;
+use ftm_core::win::to_wide;
+
+pub struct Column {
+    pub title: &'static str,
+    /// Width at 100% scaling.
+    pub width: i32,
+    /// The first click sorts largest-first (numeric activity columns).
+    pub descending_first: bool,
+}
+
+pub const fn column(title: &'static str, width: i32) -> Column {
+    Column { title, width, descending_first: false }
+}
+
+pub const fn column_desc(title: &'static str, width: i32) -> Column {
+    Column { title, width, descending_first: true }
+}
+
+/// The rows a table shows. Implemented by each page over its own (filtered, sorted) data.
+pub trait TableSource {
+    fn row_count(&self) -> usize;
+    /// Appends the text of one cell.
+    fn cell(&self, row: usize, column: usize, out: &mut String);
+    /// An identity that survives re-sorting and refreshes, used to keep the selection.
+    fn key(&self, row: usize) -> u64;
+}
+
+/// What a notification from the list view meant for the page.
+pub enum TableNotify {
+    /// Not a message this table handles.
+    NotMine,
+    /// Handled; return this from the window procedure.
+    Result(LRESULT),
+    /// The user clicked a header: re-sort, then call [`Table::refresh`].
+    SortChanged,
+    /// Delete was pressed with rows selected.
+    DeletePressed,
+}
+
+pub struct Table {
+    hwnd: HWND,
+    header: HWND,
+    columns: &'static [Column],
+    sort_column: Cell<usize>,
+    sort_descending: Cell<bool>,
+    count: Cell<usize>,
+    hot: Cell<i32>,
+    tracking_leave: Cell<bool>,
+    // The native list view occasionally scrolls itself while content churns, so the current
+    // scroll position cannot be trusted as the user's intent. Track intent from real input
+    // and re-assert it on refresh.
+    user_horizontal_scroll: Cell<i32>,
+    widths: RefCell<Vec<i32>>,
+    /// First visible row at the last refresh, and a hash of each visible row's text.
+    painted: RefCell<(usize, Vec<u64>)>,
+    text: RefCell<String>,
+    wide: RefCell<Vec<u16>>,
+    display: RefCell<Vec<u16>>,
+}
+
+impl Table {
+    pub fn create(parent: HWND, id: i32, columns: &'static [Column]) -> Rc<Table> {
+        let hwnd = create_control(w!("SysListView32"), "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, 0, parent, id);
+        send(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
+        let metrics = app().metrics.get();
+        set_font(hwnd, metrics.font);
+
+        for (index, column) in columns.iter().enumerate() {
+            let mut title = to_wide(column.title);
+            let item = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
+                fmt: LVCFMT_LEFT,
+                cx: metrics.px(column.width),
+                pszText: title.as_mut_ptr(),
+                ..unsafe { std::mem::zeroed() }
+            };
+            send(hwnd, LVM_INSERTCOLUMNW, index, &item as *const LVCOLUMNW as isize);
+        }
+
+        let table = Rc::new(Table {
+            hwnd,
+            header: send(hwnd, LVM_GETHEADER, 0, 0) as HWND,
+            columns,
+            sort_column: Cell::new(0),
+            sort_descending: Cell::new(false),
+            count: Cell::new(0),
+            hot: Cell::new(-1),
+            tracking_leave: Cell::new(false),
+            user_horizontal_scroll: Cell::new(0),
+            widths: RefCell::new(vec![0; columns.len()]),
+            painted: RefCell::new((0, Vec::new())),
+            text: RefCell::new(String::new()),
+            wide: RefCell::new(Vec::with_capacity(256)),
+            display: RefCell::new(Vec::with_capacity(256)),
+        });
+        // The page that owns the table outlives the list view, so the pointer stays valid
+        // for as long as the subclass is installed.
+        unsafe { SetWindowSubclass(hwnd, Some(list_proc), 1, Rc::as_ptr(&table) as usize) };
+        table.apply_theme();
+        table.update_header_arrows();
+        table
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn sort_column(&self) -> usize {
+        self.sort_column.get()
+    }
+
+    pub fn sort_descending(&self) -> bool {
+        self.sort_descending.get()
+    }
+
+    pub fn sort_column_title(&self) -> &'static str {
+        self.columns[self.sort_column.get()].title
+    }
+
+    /// Restores a saved sort. Unknown column titles are ignored.
+    pub fn set_sort(&self, column_title: &str, descending: bool) {
+        if let Some(index) = self.columns.iter().position(|column| column.title.eq_ignore_ascii_case(column_title)) {
+            self.sort_column.set(index);
+            self.sort_descending.set(descending);
+            self.update_header_arrows();
+        }
+    }
+
+    fn update_header_arrows(&self) {
+        for index in 0..self.columns.len() {
+            let mut item: HDITEMW = unsafe { std::mem::zeroed() };
+            item.mask = HDI_FORMAT;
+            if send(self.header, HDM_GETITEMW, index, &mut item as *mut HDITEMW as isize) == 0 {
+                continue;
+            }
+            item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+            if index == self.sort_column.get() {
+                item.fmt |= if self.sort_descending.get() { HDF_SORTDOWN } else { HDF_SORTUP };
+            }
+            send(self.header, HDM_SETITEMW, index, &item as *const HDITEMW as isize);
+        }
+    }
+
+    /// Indexes of the selected rows, in order.
+    pub fn selected_rows(&self) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut index = -1isize;
+        loop {
+            index = send(self.hwnd, LVM_GETNEXTITEM, index as usize, LVNI_SELECTED as isize);
+            if index < 0 {
+                return rows;
+            }
+            rows.push(index as usize);
+        }
+    }
+
+    pub fn first_selected(&self) -> Option<usize> {
+        let index = send(self.hwnd, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        (index >= 0).then_some(index as usize)
+    }
+
+    /// Keys of the selected rows. Call before the page replaces or re-sorts its data, then
+    /// pass the result to [`Table::refresh`].
+    pub fn selected_keys(&self, source: &dyn TableSource) -> Vec<u64> {
+        let count = source.row_count();
+        self.selected_rows().into_iter().filter(|row| *row < count).map(|row| source.key(row)).collect()
+    }
+
+    /// Shows the source's current rows: keeps the selection on the same items and the
+    /// horizontal scroll where the user left it, and repaints only what changed.
+    pub fn refresh(&self, source: &dyn TableSource, selected_keys: &[u64]) {
+        let count = source.row_count();
+        let count_changed = count != self.count.get();
+        let horizontal_scroll = self.user_horizontal_scroll.get();
+
+        // Redraw is frozen natively: nothing is invalidated when it is switched back on, so
+        // the changed rows can be repainted selectively below.
+        send(self.hwnd, WM_SETREDRAW, 0, 0);
+        if count_changed {
+            // NOSCROLL: otherwise a count change scrolls the focused item into view,
+            // flashing the viewport back to the first column.
+            send(self.hwnd, LVM_SETITEMCOUNT, count, (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize);
+            self.count.set(count);
+        }
+        self.restore_selection(source, selected_keys);
+        // Redraw must be back on before the scroll is restored: switching it on runs the
+        // list view's deferred "scroll focused item into view", which would undo the restore.
+        send(self.hwnd, WM_SETREDRAW, 1, 0);
+        self.restore_horizontal_scroll(horizontal_scroll);
+        self.invalidate_changed_rows(source, count_changed);
+    }
+
+    fn restore_selection(&self, source: &dyn TableSource, selected_keys: &[u64]) {
+        let before = self.selected_rows();
+        let after: Vec<usize> = if selected_keys.is_empty() { Vec::new() } else { (0..source.row_count()).filter(|row| selected_keys.contains(&source.key(*row))).collect() };
+        // Touch the native selection only when it moved; each change invalidates rows.
+        if before == after {
+            return;
+        }
+
+        self.set_item_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        for (position, row) in after.iter().enumerate() {
+            // Keyboard navigation continues from the first selected row.
+            let state = if position == 0 { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_SELECTED };
+            self.set_item_state(*row, state, state);
+        }
+    }
+
+    fn set_item_state(&self, row: usize, state: u32, mask: u32) {
+        let item = LVITEMW { mask: LVIF_STATE, state, stateMask: mask, ..unsafe { std::mem::zeroed() } };
+        send(self.hwnd, LVM_SETITEMSTATE, row, &item as *const LVITEMW as isize);
+    }
+
+    /// Selects the row with `key` and scrolls it into view. False when it is not listed.
+    pub fn select_key(&self, source: &dyn TableSource, key: u64) -> bool {
+        let Some(row) = (0..source.row_count()).find(|row| source.key(*row) == key) else {
+            return false;
+        };
+        self.set_item_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        self.set_item_state(row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        send(self.hwnd, LVM_ENSUREVISIBLE, row, 0);
+        self.user_horizontal_scroll.set(self.horizontal_scroll());
+        true
+    }
+
+    fn row_hash(&self, source: &dyn TableSource, row: usize) -> u64 {
+        let mut text = self.text.borrow_mut();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for column in 0..self.columns.len() {
+            text.clear();
+            source.cell(row, column, &mut text);
+            for byte in text.bytes() {
+                hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash = (hash ^ 0xFF).wrapping_mul(0x0000_0100_0000_01b3); // cell separator
+        }
+        hash
+    }
+
+    fn invalidate_changed_rows(&self, source: &dyn TableSource, count_changed: bool) {
+        let count = source.row_count();
+        let top = send(self.hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        let per_page = send(self.hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize;
+        let end = count.min(top + per_page + 2);
+        let hashes: Vec<u64> = (top..end).map(|row| self.row_hash(source, row)).collect();
+        let (previous_top, previous) = self.painted.replace((top, hashes.clone()));
+
+        if count_changed {
+            unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
+            return;
+        }
+
+        // The list view repaints every row inside the bounding box of its update region, so
+        // scattered changes would drag in every row between them. Paint each run of changed
+        // rows on its own, after flushing whatever the control invalidated itself.
+        unsafe { UpdateWindow(self.hwnd) };
+        let changed = |row: usize| {
+            let before = row.checked_sub(previous_top).and_then(|offset| previous.get(offset));
+            before != Some(&hashes[row - top])
+        };
+        let mut run_start: Option<usize> = None;
+        for row in top..=end {
+            if row < end && changed(row) {
+                run_start.get_or_insert(row);
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                if let (Some(first), Some(last)) = (self.row_rect(start), self.row_rect(row - 1)) {
+                    let bounds = RECT { left: first.left.min(last.left), top: first.top, right: first.right.max(last.right), bottom: last.bottom };
+                    unsafe {
+                        InvalidateRect(self.hwnd, &bounds, 0);
+                        UpdateWindow(self.hwnd);
+                    }
+                }
+            }
+        }
+    }
+
+    fn row_rect(&self, row: usize) -> Option<RECT> {
+        let mut bounds = RECT { left: LVIR_BOUNDS as i32, top: 0, right: 0, bottom: 0 };
+        (send(self.hwnd, LVM_GETITEMRECT, row, &mut bounds as *mut RECT as isize) != 0).then_some(bounds)
+    }
+
+    fn invalidate_row(&self, row: i32) {
+        if row >= 0 {
+            if let Some(bounds) = self.row_rect(row as usize) {
+                unsafe { InvalidateRect(self.hwnd, &bounds, 0) };
+            }
+        }
+    }
+
+    fn horizontal_scroll(&self) -> i32 {
+        unsafe { GetScrollPos(self.hwnd, SB_HORZ) }
+    }
+
+    fn restore_horizontal_scroll(&self, position: i32) {
+        if position <= 0 {
+            return;
+        }
+        let delta = position - self.horizontal_scroll();
+        if delta != 0 {
+            send(self.hwnd, LVM_SCROLL, delta as usize, 0);
+        }
+    }
+
+    /// Handles a WM_NOTIFY the page received. `lparam` is the message's LPARAM.
+    pub fn on_notify(&self, lparam: LPARAM, source: &dyn TableSource) -> TableNotify {
+        // SAFETY: WM_NOTIFY always carries a pointer to a structure that starts with NMHDR.
+        let header = unsafe { &*(lparam as *const NMHDR) };
+        if header.hwndFrom != self.hwnd {
+            return TableNotify::NotMine;
+        }
+
+        match header.code {
+            NM_CUSTOMDRAW => {
+                // SAFETY: the list view sends NMLVCUSTOMDRAW with this code.
+                let draw = unsafe { &*(lparam as *const NMLVCUSTOMDRAW) };
+                TableNotify::Result(self.custom_draw(&draw.nmcd, source))
+            }
+            LVN_GETDISPINFOW => {
+                // SAFETY: as above for NMLVDISPINFOW; the control reads the text before it
+                // asks for the next item, and `display` is not touched in between.
+                let info = unsafe { &mut *(lparam as *mut NMLVDISPINFOW) };
+                if info.item.mask & LVIF_TEXT != 0 {
+                    let mut text = self.text.borrow_mut();
+                    text.clear();
+                    if (info.item.iItem as usize) < source.row_count() && (info.item.iSubItem as usize) < self.columns.len() {
+                        source.cell(info.item.iItem as usize, info.item.iSubItem as usize, &mut text);
+                    }
+                    let mut display = self.display.borrow_mut();
+                    display.clear();
+                    display.extend(text.encode_utf16());
+                    display.push(0);
+                    info.item.pszText = display.as_mut_ptr();
+                }
+                TableNotify::Result(0)
+            }
+            LVN_COLUMNCLICK => {
+                // SAFETY: as above for NMLISTVIEW.
+                let clicked = unsafe { &*(lparam as *const NMLISTVIEW) }.iSubItem.max(0) as usize;
+                if clicked >= self.columns.len() {
+                    return TableNotify::Result(0);
+                }
+                if clicked == self.sort_column.get() {
+                    self.sort_descending.set(!self.sort_descending.get());
+                } else {
+                    self.sort_column.set(clicked);
+                    self.sort_descending.set(self.columns[clicked].descending_first);
+                }
+                self.update_header_arrows();
+                TableNotify::SortChanged
+            }
+            LVN_KEYDOWN => {
+                // SAFETY: as above for NMLVKEYDOWN.
+                let key = unsafe { &*(lparam as *const NMLVKEYDOWN) }.wVKey;
+                if key == VK_DELETE && self.first_selected().is_some() { TableNotify::DeletePressed } else { TableNotify::Result(0) }
+            }
+            // Type-to-find is not offered; say "not found" rather than let the control guess.
+            LVN_ODFINDITEMW => TableNotify::Result(-1),
+            _ => TableNotify::NotMine,
+        }
+    }
+
+    fn custom_draw(&self, draw: &NMCUSTOMDRAW, source: &dyn TableSource) -> LRESULT {
+        match draw.dwDrawStage {
+            CDDS_PREPAINT => {
+                let mut widths = self.widths.borrow_mut();
+                for (index, width) in widths.iter_mut().enumerate() {
+                    *width = send(self.hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
+                }
+                CDRF_NOTIFYITEMDRAW as LRESULT
+            }
+            CDDS_ITEMPREPAINT => {
+                self.draw_row(draw, source);
+                CDRF_SKIPDEFAULT as LRESULT
+            }
+            _ => CDRF_DODEFAULT as LRESULT,
+        }
+    }
+
+    fn draw_row(&self, draw: &NMCUSTOMDRAW, source: &dyn TableSource) {
+        let row = draw.dwItemSpec;
+        let Some(bounds) = self.row_rect(row) else {
+            return;
+        };
+        let theme = app().theme.get();
+        let metrics = app().metrics.get();
+        let hdc = draw.hdc;
+        let selected = send(self.hwnd, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
+        let back = if selected {
+            theme.highlight
+        } else if row as i32 == self.hot.get() {
+            theme.hover
+        } else {
+            theme.panel
+        };
+        // A stale request from the control while the row count changes: just clear it.
+        let in_range = row < source.row_count();
+
+        let previous_font = unsafe { SelectObject(hdc, metrics.font) };
+        let previous_color = unsafe { SetTextColor(hdc, if selected { theme.highlight_text } else { theme.fore }) };
+        let text_top = bounds.top + (bounds.bottom - bounds.top - metrics.line) / 2;
+        // Text starts a little inside the cell, as the system's own cell text does.
+        let text_inset = metrics.px(4) + (metrics.line + 5) / 6;
+        let right_padding = metrics.px(4);
+        let client_width = client_size(self.hwnd).0;
+
+        let widths = self.widths.borrow();
+        let mut text = self.text.borrow_mut();
+        let mut wide = self.wide.borrow_mut();
+        let mut left = bounds.left;
+        for (column, width) in widths.iter().copied().enumerate() {
+            if left + width > 0 && left < client_width && width > 0 {
+                text.clear();
+                if in_range {
+                    source.cell(row, column, &mut text);
+                }
+                wide.clear();
+                // A line break would otherwise draw as a box; show the first line.
+                wide.extend(text.encode_utf16().take_while(|unit| *unit != b'\r' as u16 && *unit != b'\n' as u16));
+
+                // The bottom pixel row and the right pixel column are the grid.
+                let cell = RECT { left, top: bounds.top, right: left + width - 1, bottom: bounds.bottom - 1 };
+                let available = width - 1 - text_inset - right_padding;
+                // No glyph of the UI font is wider than a line is tall, so short text is
+                // known to fit without measuring it.
+                if wide.len() as i32 * metrics.line > available && wide_width(hdc, &wide) > available {
+                    const ELLIPSIS: [u16; 3] = [b'.' as u16; 3];
+                    let fit = fit_count(hdc, &wide, available - wide_width(hdc, &ELLIPSIS));
+                    wide.truncate(fit);
+                    wide.extend_from_slice(&ELLIPSIS);
+                }
+                text_cell(hdc, &cell, left + text_inset, text_top, &wide, back);
+                fill(hdc, &RECT { left: left + width - 1, top: bounds.top, right: left + width, bottom: bounds.bottom - 1 }, theme.grid);
+            }
+            left += width;
+        }
+        fill(hdc, &RECT { left: bounds.left, top: bounds.bottom - 1, right: left.max(bounds.right), bottom: bounds.bottom }, theme.grid);
+
+        unsafe {
+            SetTextColor(hdc, previous_color);
+            SelectObject(hdc, previous_font);
+        }
+    }
+
+    /// Applies the current theme's colors and visual style.
+    pub fn apply_theme(&self) {
+        let theme = app().theme.get();
+        style_control(self.hwnd, theme.dark, ControlStyle::Explorer);
+        style_control(self.header, theme.dark, ControlStyle::Header);
+        send(self.hwnd, LVM_SETBKCOLOR, 0, theme.panel as isize);
+        send(self.hwnd, LVM_SETTEXTBKCOLOR, 0, theme.panel as isize);
+        send(self.hwnd, LVM_SETTEXTCOLOR, 0, theme.fore as isize);
+        unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 1) };
+        unsafe { InvalidateRect(self.header, std::ptr::null(), 1) };
+    }
+
+    /// Applies new fonts and rescales the column widths after a DPI change.
+    pub fn apply_dpi(&self, old_dpi: u32, new_dpi: u32) {
+        set_font(self.hwnd, app().metrics.get().font);
+        if old_dpi == new_dpi || old_dpi == 0 {
+            return;
+        }
+        for index in 0..self.columns.len() {
+            let width = send(self.hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
+            send(self.hwnd, LVM_SETCOLUMNWIDTH, index, ((width as i64 * new_dpi as i64 + old_dpi as i64 / 2) / old_dpi as i64) as isize);
+        }
+    }
+
+    fn hit_row(&self, x: i32, y: i32) -> i32 {
+        let mut hit: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+        hit.pt = POINT { x, y };
+        send(self.hwnd, LVM_SUBITEMHITTEST, 0, &mut hit as *mut LVHITTESTINFO as isize) as i32
+    }
+
+    fn set_hot(&self, row: i32) {
+        let previous = self.hot.replace(row);
+        if previous != row {
+            self.invalidate_row(previous);
+            self.invalidate_row(row);
+        }
+    }
+}
+
+// Messages of the list view itself: hover tracking, the user's scroll intent, and the
+// header's text color in dark mode (the header reports to the list view, not to the page).
+unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
+    unsafe {
+        // SAFETY: `data` is the table that installed this subclass; see Table::create.
+        let table = &*(data as *const Table);
+        match msg {
+            WM_NOTIFY => {
+                let header = &*(lparam as *const NMHDR);
+                if header.hwndFrom == table.header && header.code == NM_CUSTOMDRAW && app().theme.get().dark {
+                    let draw = &*(lparam as *const NMCUSTOMDRAW);
+                    match draw.dwDrawStage {
+                        CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
+                        CDDS_ITEMPREPAINT => {
+                            SetTextColor(draw.hdc, app().theme.get().fore);
+                            return CDRF_DODEFAULT as LRESULT;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WM_MOUSEMOVE => {
+                table.set_hot(table.hit_row(x_of(lparam), y_of(lparam)));
+                if !table.tracking_leave.replace(true) {
+                    let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    TrackMouseEvent(&mut track);
+                }
+            }
+            WM_MOUSELEAVE => {
+                table.tracking_leave.set(false);
+                table.set_hot(-1);
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(list_proc), 1);
+            }
+            _ => {}
+        }
+
+        let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+        if matches!(msg, WM_HSCROLL | WM_MOUSEHWHEEL | WM_KEYDOWN) {
+            table.user_horizontal_scroll.set(table.horizontal_scroll());
+        }
+        result
+    }
+}
+
+// Keeps the linker from discarding the stock-object import the list view's class relies on
+// in some configurations; also documents that the control erases with its own back color.
+#[allow(dead_code)]
+fn _stock() {
+    unsafe { GetStockObject(WHITE_BRUSH) };
+}
+
+/// FNV-1a over a string, for row keys built from names.
+pub fn key_of(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.bytes() {
+        hash = (hash ^ byte.to_ascii_lowercase() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
