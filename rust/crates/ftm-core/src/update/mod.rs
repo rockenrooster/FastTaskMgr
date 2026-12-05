@@ -1,1 +1,821 @@
-//! (stub)
+//! Signed updates from GitHub Releases.
+//!
+//! The trust boundary is the signed manifest, not the release host: a release offers an
+//! installer, a small JSON manifest (version, URL, size, SHA-256) and a signature over the
+//! exact manifest bytes. Nothing is enabled unless the signature verifies against the key
+//! compiled into the app and the manifest agrees with the release, and the installer's size
+//! and hash are checked while downloading and again before it runs.
+
+pub mod crypto;
+pub mod http;
+
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::Deserialize;
+
+use crate::settings::data_dir;
+use crate::win::shell::shell_execute;
+use crate::{Error, Result};
+
+const REPOSITORY_OWNER: &str = "rockenrooster";
+const REPOSITORY_NAME: &str = "FastTaskMgr";
+const SETUP_ASSET_NAME: &str = "FastTaskMgr-Setup.exe";
+const MANIFEST_ASSET_NAME: &str = "FastTaskMgr-Setup.exe.manifest.json";
+const MANIFEST_SIGNATURE_ASSET_NAME: &str = "FastTaskMgr-Setup.exe.manifest.sig";
+const INSTALLER_ARGUMENTS: &str = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS";
+const SMALL_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+
+/// The key release manifests are signed with. The private half exists only in CI.
+pub const PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAuFaMtuK5tP7gkjwyX268
+xdRnbQQqoz72C1Ku+AZFy6EJFgUL+wG5GNK94yxTYZHQQerv0vsFs4UewSWRZweK
+xDszdBe0fqeaokFpILZydQu34S5mox1QIMvBoXlosB8Hjr5XDalOURIZR1Fc0KoG
+MZkEYMGI3NRvyTYmmJlf5GHsBBGxGrYfKF5UhydcdbkKEkjjNaCl9h/z+bkN4J0B
+yQPDw2DVQ/gQAN/UFWG76NXoqMnuCgX+mwLcqwsEWoucF73P/C3ljdwpYaDrt7aL
+ryHmcLKBXTvrTJCSc7KH7A8ePQkj+FKQKcDew7GsNDq/370MKwJafxFffOCercCo
+rhEnSvXTXXYRjlBO2m1BV15ZXYBQJfpyQ2l9ceAY1o2fMNUazV1SWcgQQNqqAYHr
+uTsnUzIQyMMGElp2CcJeRjIlY8fKnnJ3lPFJuojEf+/X2evQBH1yjl3uoNU7RU9l
+yIl3oxgDNpbguHm2PrXeJU1Lu8cGo2blEThZKPXiSrvxAgMBAAE=
+-----END PUBLIC KEY-----";
+
+/// A four-part version, as release tags use (`vX.Y.Z.W`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct Version(pub [u32; 4]);
+
+impl Version {
+    /// Parses "1.2", "1.2.3" or "1.2.3.4", with an optional leading "v". Missing parts are zero.
+    pub fn parse(text: &str) -> Option<Version> {
+        let text = text.trim();
+        let text = text.strip_prefix(['v', 'V']).unwrap_or(text);
+        let mut parts = [0u32; 4];
+        let mut count = 0;
+        for part in text.split('.') {
+            if count == 4 {
+                return None;
+            }
+            let part = part.trim();
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            parts[count] = part.parse::<u32>().ok().filter(|value| *value <= i32::MAX as u32)?;
+            count += 1;
+        }
+        (count >= 2).then_some(Version(parts))
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}.{}", self.0[0], self.0[1], self.0[2], self.0[3])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateCheckResult {
+    pub current_version: Version,
+    pub latest_version: Option<Version>,
+    pub latest_version_text: String,
+    pub is_update_available: bool,
+    /// A newer, trusted installer exists.
+    pub can_download: bool,
+    /// The latest installer is trusted, whether or not it is newer. Lets a portable copy
+    /// install itself even when it is already current.
+    pub can_install: bool,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_size_bytes: i64,
+    pub asset_sha256: Option<String>,
+    pub message: String,
+}
+
+impl UpdateCheckResult {
+    fn without_release(current_version: Version, latest_version_text: &str, message: String) -> Self {
+        Self {
+            current_version,
+            latest_version: None,
+            latest_version_text: latest_version_text.to_string(),
+            is_update_available: false,
+            can_download: false,
+            can_install: false,
+            release_url: None,
+            asset_name: None,
+            download_url: None,
+            asset_size_bytes: 0,
+            asset_sha256: None,
+            message,
+        }
+    }
+
+    fn not_found(current_version: Version) -> Self {
+        Self::without_release(current_version, "No release", "No GitHub release was found.".into())
+    }
+
+    fn error(current_version: Version, message: String) -> Self {
+        Self::without_release(current_version, "Unknown", message)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateManifest {
+    #[serde(default)]
+    schema_version: i64,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    asset_name: String,
+    #[serde(default)]
+    download_url: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    size_bytes: i64,
+    #[serde(default)]
+    created_utc: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    #[serde(default)]
+    tag_name: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    assets: Option<Vec<GitHubAsset>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: i64,
+}
+
+/// Where release metadata comes from. The real one is HTTPS; tests substitute fixtures.
+pub trait Fetch {
+    /// Status code and body of a GET.
+    fn get(&self, url: &str) -> Result<(u32, Vec<u8>)>;
+}
+
+impl Fetch for http::Client {
+    fn get(&self, url: &str) -> Result<(u32, Vec<u8>)> {
+        self.get_bytes(url, Some("application/vnd.github+json"), SMALL_RESPONSE_LIMIT)
+    }
+}
+
+pub fn latest_release_api() -> String {
+    format!("https://api.github.com/repos/{REPOSITORY_OWNER}/{REPOSITORY_NAME}/releases/latest")
+}
+
+/// Looks up the latest release and decides what, if anything, may be installed.
+pub fn check_release(fetch: &dyn Fetch, current: Version, public_key_pem: &str) -> UpdateCheckResult {
+    let fail = |message: String| UpdateCheckResult::error(current, format!("Update check failed: {message}"));
+    let (status, body) = match fetch.get(&latest_release_api()) {
+        Ok(response) => response,
+        Err(error) => return fail(error.message),
+    };
+    if status == 404 {
+        return UpdateCheckResult::not_found(current);
+    }
+    if !(200..300).contains(&status) {
+        return fail(format!("the release server answered with status {status}."));
+    }
+
+    let release: GitHubRelease = match serde_json::from_slice(&body) {
+        Ok(release) => release,
+        Err(error) => return fail(error.to_string()),
+    };
+    let Some(version_text) = release.tag_name.as_deref().map(str::trim).filter(|tag| !tag.is_empty()).map(str::to_string) else {
+        return UpdateCheckResult::error(current, "GitHub returned an empty release response.".into());
+    };
+    let Some(latest) = Version::parse(&version_text) else {
+        return UpdateCheckResult::error(current, format!("Latest release tag {version_text} is not a version."));
+    };
+
+    let assets = release.assets.unwrap_or_default();
+    let select = |name: &str| assets.iter().find(|asset| asset.name.eq_ignore_ascii_case(name));
+    let (setup, manifest_asset, signature_asset) = (select(SETUP_ASSET_NAME), select(MANIFEST_ASSET_NAME), select(MANIFEST_SIGNATURE_ASSET_NAME));
+
+    let is_update_available = latest > current;
+    let mut result = UpdateCheckResult {
+        current_version: current,
+        latest_version: Some(latest),
+        latest_version_text: version_text.clone(),
+        is_update_available,
+        can_download: false,
+        can_install: false,
+        release_url: release.html_url,
+        asset_name: setup.map(|asset| asset.name.clone()),
+        download_url: None,
+        asset_size_bytes: setup.map_or(0, |asset| asset.size),
+        asset_sha256: None,
+        message: "FastTaskMgr is up to date.".into(),
+    };
+
+    match (setup, manifest_asset, signature_asset) {
+        (Some(setup), Some(manifest_asset), Some(signature_asset)) => {
+            match trusted_manifest(fetch, manifest_asset, signature_asset, &version_text, latest, setup, public_key_pem) {
+                Ok(manifest) => {
+                    result.asset_sha256 = Some(manifest.sha256.trim().to_lowercase());
+                    result.download_url = Some(manifest.download_url);
+                    result.asset_size_bytes = manifest.size_bytes;
+                    result.can_install = true;
+                    result.can_download = is_update_available;
+                    if is_update_available {
+                        result.message = "Update available.".into();
+                    }
+                }
+                // Fail closed: a newer release with untrusted metadata is reported, not offered.
+                Err(reason) if is_update_available => result.message = format!("Update found, but manifest validation failed: {reason}."),
+                Err(_) => {}
+            }
+        }
+        _ if is_update_available => result.message = "Update found, but signed update assets are missing.".into(),
+        _ => {}
+    }
+    result
+}
+
+fn trusted_manifest(
+    fetch: &dyn Fetch,
+    manifest_asset: &GitHubAsset,
+    signature_asset: &GitHubAsset,
+    release_tag: &str,
+    release_version: Version,
+    setup: &GitHubAsset,
+    public_key_pem: &str,
+) -> std::result::Result<UpdateManifest, String> {
+    let download = |url: &str| match fetch.get(url) {
+        Ok((status, body)) if (200..300).contains(&status) => Ok(body),
+        Ok((status, _)) => Err(format!("the release server answered with status {status}")),
+        Err(error) => Err(error.message),
+    };
+    let manifest_bytes = download(&manifest_asset.browser_download_url)?;
+    let signature = download(&signature_asset.browser_download_url)?;
+    // The signature is checked before a single manifest value is trusted.
+    if !crypto::verify_manifest_signature(&manifest_bytes, &signature, public_key_pem) {
+        return Err("manifest signature is invalid".into());
+    }
+
+    let manifest: UpdateManifest = serde_json::from_slice(&manifest_bytes).map_err(|_| "manifest is empty".to_string())?;
+    validate_manifest(&manifest, release_tag, release_version, setup)?;
+    Ok(manifest)
+}
+
+fn validate_manifest(manifest: &UpdateManifest, release_tag: &str, release_version: Version, setup: &GitHubAsset) -> std::result::Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err("manifest schema version is unsupported".into());
+    }
+    if manifest.tag != release_tag {
+        return Err("manifest tag does not match release tag".into());
+    }
+    if Version::parse(&manifest.version) != Some(release_version) {
+        return Err("manifest version does not match release version".into());
+    }
+    if manifest.asset_name != SETUP_ASSET_NAME {
+        return Err("manifest asset name is invalid".into());
+    }
+    if manifest.size_bytes <= 0 || manifest.size_bytes != setup.size {
+        return Err("manifest size does not match release asset".into());
+    }
+    if !is_sha256_hex(manifest.sha256.trim()) {
+        return Err("manifest SHA-256 is invalid".into());
+    }
+    if !looks_like_timestamp(&manifest.created_utc) {
+        return Err("manifest createdUtc is invalid".into());
+    }
+    if manifest.download_url != setup.browser_download_url || !is_expected_download_url(&manifest.download_url, release_tag) {
+        return Err("manifest download URL is invalid".into());
+    }
+    Ok(())
+}
+
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The installer must come from this project's own release, over HTTPS.
+fn is_expected_download_url(url: &str, release_tag: &str) -> bool {
+    let expected = format!("github.com/{REPOSITORY_OWNER}/{REPOSITORY_NAME}/releases/download/{release_tag}/{SETUP_ASSET_NAME}");
+    let Some(rest) = url.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else {
+        return false;
+    };
+    match rest.split_once('/') {
+        Some((host, path)) => host.eq_ignore_ascii_case("github.com") && expected.split_once('/').is_some_and(|(_, expected_path)| path == expected_path),
+        None => false,
+    }
+}
+
+/// Accepts ISO 8601 date-times such as `2026-06-29T00:00:00.0000000Z`.
+fn looks_like_timestamp(text: &str) -> bool {
+    let bytes = text.trim().as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes.get(range).is_some_and(|part| part.iter().all(u8::is_ascii_digit));
+    let is = |index: usize, expected: &[u8]| bytes.get(index).is_some_and(|byte| expected.contains(byte));
+    if !(digits(0..4) && is(4, b"-") && digits(5..7) && is(7, b"-") && digits(8..10) && is(10, b"Tt ") && digits(11..13) && is(13, b":") && digits(14..16)) {
+        return false;
+    }
+
+    let number = |range: std::ops::Range<usize>| std::str::from_utf8(&bytes[range]).ok().and_then(|part| part.parse::<u32>().ok()).unwrap_or(u32::MAX);
+    if !(1..=12).contains(&number(5..7)) || !(1..=31).contains(&number(8..10)) || number(11..13) > 23 || number(14..16) > 59 {
+        return false;
+    }
+
+    // Optional seconds, fraction and zone.
+    let mut index = 16;
+    if is(index, b":") {
+        if !digits(index + 1..index + 3) || number(index + 1..index + 3) > 59 {
+            return false;
+        }
+        index += 3;
+        if is(index, b".") {
+            index += 1;
+            let start = index;
+            while is(index, b"0123456789") {
+                index += 1;
+            }
+            if index == start {
+                return false;
+            }
+        }
+    }
+    match &bytes[index.min(bytes.len())..] {
+        [] | [b'Z' | b'z'] => true,
+        [b'+' | b'-', zone @ ..] => zone.len() == 5 && zone[2] == b':' && zone[..2].iter().chain(&zone[3..]).all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct State {
+    checking: bool,
+    downloading: bool,
+    download_progress: f64,
+    last_result: Option<Arc<UpdateCheckResult>>,
+}
+
+type StatusCallback = Box<dyn Fn() + Send + Sync>;
+
+/// Owns the update state; the UI only renders it. Checks and downloads block, so callers
+/// run them off the UI thread and listen for status changes.
+pub struct UpdateService {
+    current_version: Version,
+    state: Mutex<State>,
+    on_status_changed: Mutex<Option<StatusCallback>>,
+}
+
+impl UpdateService {
+    pub fn new(current_version: Version) -> Self {
+        Self { current_version, state: Mutex::new(State::default()), on_status_changed: Mutex::new(None) }
+    }
+
+    /// Called (on whichever thread made the change) when any state below changes.
+    pub fn set_status_callback(&self, callback: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.on_status_changed.lock() {
+            *slot = Some(Box::new(callback));
+        }
+    }
+
+    pub fn current_version(&self) -> Version {
+        self.current_version
+    }
+
+    pub fn last_result(&self) -> Option<Arc<UpdateCheckResult>> {
+        self.state.lock().ok().and_then(|state| state.last_result.clone())
+    }
+
+    pub fn is_checking(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.checking)
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.downloading)
+    }
+
+    pub fn download_progress(&self) -> f64 {
+        self.state.lock().map_or(0.0, |state| state.download_progress)
+    }
+
+    pub fn is_update_available(&self) -> bool {
+        self.last_result().is_some_and(|result| result.is_update_available)
+    }
+
+    fn user_agent(&self) -> String {
+        format!("FastTaskMgr/{}", self.current_version)
+    }
+
+    fn notify(&self) {
+        if let Ok(callback) = self.on_status_changed.lock() {
+            if let Some(callback) = callback.as_ref() {
+                callback();
+            }
+        }
+    }
+
+    fn update_state(&self, change: impl FnOnce(&mut State)) {
+        if let Ok(mut state) = self.state.lock() {
+            change(&mut state);
+        }
+        self.notify();
+    }
+
+    /// Checks GitHub for the latest release. Only one check runs at a time: a second call
+    /// while one is in flight returns `None` and the first one's result arrives as usual.
+    pub fn check(&self) -> Option<Arc<UpdateCheckResult>> {
+        {
+            let mut state = self.state.lock().ok()?;
+            if state.checking {
+                return None;
+            }
+            state.checking = true;
+        }
+        self.notify();
+
+        let result = Arc::new(match http::Client::new(&self.user_agent()) {
+            Ok(client) => check_release(&client, self.current_version, PUBLIC_KEY_PEM),
+            Err(error) => UpdateCheckResult::error(self.current_version, format!("Update check failed: {}", error.message)),
+        });
+        self.update_state(|state| {
+            state.checking = false;
+            state.last_result = Some(Arc::clone(&result));
+        });
+        Some(result)
+    }
+
+    /// Downloads the newer installer found by the last check.
+    pub fn download_latest(&self) -> Result<PathBuf> {
+        let result = self.last_result().ok_or_else(|| Error::msg("Check for updates before downloading."))?;
+        if !result.can_download || result.download_url.is_none() {
+            return Err(Error::msg("No downloadable update is available."));
+        }
+        self.download_setup(&result)
+    }
+
+    /// Downloads the latest signed installer even when it is not newer (portable -> installed).
+    pub fn download_installer(&self) -> Result<PathBuf> {
+        let result = match self.last_result() {
+            Some(result) => result,
+            None => self.check().or_else(|| self.last_result()).ok_or_else(|| Error::msg("No signed installer is available."))?,
+        };
+        if !result.can_install || result.download_url.is_none() {
+            return Err(Error::msg("No signed installer is available."));
+        }
+        self.download_setup(&result)
+    }
+
+    fn download_setup(&self, result: &UpdateCheckResult) -> Result<PathBuf> {
+        let (Some(url), Some(expected_hash)) = (result.download_url.as_deref(), result.asset_sha256.as_deref()) else {
+            return Err(Error::msg("Update metadata is incomplete."));
+        };
+        if expected_hash.trim().is_empty() || result.asset_size_bytes <= 0 {
+            return Err(Error::msg("Update metadata is incomplete."));
+        }
+
+        self.update_state(|state| {
+            state.downloading = true;
+            state.download_progress = 0.0;
+        });
+        let outcome = self.download_verified(url, expected_hash, result.asset_size_bytes as u64);
+        self.update_state(|state| {
+            state.downloading = false;
+            state.download_progress = if outcome.is_ok() { 100.0 } else { 0.0 };
+        });
+        outcome
+    }
+
+    fn download_verified(&self, url: &str, expected_hash: &str, expected_size: u64) -> Result<PathBuf> {
+        let directory = data_dir().join("Updates");
+        fs::create_dir_all(&directory)?;
+        let target = directory.join(SETUP_ASSET_NAME);
+        let temporary = directory.join(format!("{SETUP_ASSET_NAME}.download"));
+        let size_mismatch = || Error::msg("Downloaded update size does not match the signed manifest.");
+
+        let attempt = (|| {
+            let client = http::Client::new(&self.user_agent())?;
+            let mut file = fs::File::create(&temporary)?;
+            let mut hasher = crypto::Sha256::new().ok_or_else(|| Error::msg("SHA-256 is unavailable."))?;
+            let mut received = 0u64;
+            let total = std::cell::Cell::new(None);
+            let status = client.get(
+                url,
+                None,
+                &mut |head| {
+                    if !(200..300).contains(&head.status) {
+                        return Err(Error::msg(format!("The download server answered with status {}.", head.status)));
+                    }
+                    // A wrong length means a wrong file; stop before downloading it.
+                    if head.content_length.is_some_and(|length| length > 0 && length != expected_size) {
+                        return Err(size_mismatch());
+                    }
+                    total.set(head.content_length.filter(|length| *length > 0));
+                    Ok(())
+                },
+                &mut |chunk| {
+                    file.write_all(chunk)?;
+                    hasher.update(chunk);
+                    received += chunk.len() as u64;
+                    if received > expected_size {
+                        return Err(size_mismatch());
+                    }
+                    if let Some(total) = total.get() {
+                        self.set_download_progress(received as f64 / total as f64 * 100.0);
+                    }
+                    Ok(())
+                },
+            )?;
+            let _ = status;
+            file.sync_all()?;
+            drop(file);
+
+            if received != expected_size {
+                return Err(size_mismatch());
+            }
+            let hash = hasher.finish().map(|digest| crypto::hex(&digest)).unwrap_or_default();
+            if !hash.eq_ignore_ascii_case(expected_hash.trim()) {
+                return Err(Error::msg("Downloaded update hash does not match the signed manifest."));
+            }
+            // Only a fully verified file gets the real name.
+            fs::rename(&temporary, &target)?;
+            Ok(target.clone())
+        })();
+
+        if attempt.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        attempt
+    }
+
+    fn set_download_progress(&self, progress: f64) {
+        let changed = self.state.lock().is_ok_and(|mut state| {
+            if (state.download_progress - progress).abs() < 1.0 {
+                return false;
+            }
+            state.download_progress = progress;
+            true
+        });
+        if changed {
+            self.notify();
+        }
+    }
+
+    /// Verifies the downloaded installer once more and runs it unattended. The caller exits
+    /// right after, and the installer relaunches the app when it is done.
+    pub fn install_downloaded_update(&self, setup_path: &Path) -> Result<()> {
+        if !setup_path.is_file() {
+            return Err(Error::msg("Downloaded update file was not found."));
+        }
+        let result = self.last_result().ok_or_else(|| Error::msg("Check for updates before installing."))?;
+        validate_downloaded_file(setup_path, &result)?;
+        shell_execute(&setup_path.to_string_lossy(), Some(INSTALLER_ARGUMENTS), None)
+    }
+}
+
+fn validate_downloaded_file(path: &Path, result: &UpdateCheckResult) -> Result<()> {
+    let Some(expected_hash) = result.asset_sha256.as_deref().filter(|hash| !hash.trim().is_empty() && result.asset_size_bytes > 0) else {
+        return Err(Error::msg("Update metadata is incomplete."));
+    };
+    if fs::metadata(path)?.len() != result.asset_size_bytes as u64 {
+        return Err(Error::msg("Downloaded update size does not match the signed manifest."));
+    }
+    let hash = crypto::hex(&crypto::sha256_file(path)?);
+    if !hash.eq_ignore_ascii_case(expected_hash.trim()) {
+        return Err(Error::msg("Downloaded update hash does not match the signed manifest."));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const SETUP_URL: &str = "https://github.com/rockenrooster/FastTaskMgr/releases/download/v9.9.9.9/FastTaskMgr-Setup.exe";
+    const MANIFEST_URL: &str = "https://example.invalid/manifest.json";
+    const SIGNATURE_URL: &str = "https://example.invalid/manifest.sig";
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    struct FakeServer(HashMap<String, (u32, Vec<u8>)>);
+
+    impl Fetch for FakeServer {
+        fn get(&self, url: &str) -> Result<(u32, Vec<u8>)> {
+            self.0.get(url).cloned().ok_or_else(|| Error::msg("offline"))
+        }
+    }
+
+    struct Release {
+        key: crypto::TestKey,
+        tag: &'static str,
+        manifest: String,
+        setup_size: i64,
+        include_signature: bool,
+        signature_over: Option<Vec<u8>>,
+    }
+
+    impl Release {
+        fn new() -> Self {
+            Self { key: crypto::TestKey::generate(2048).expect("key"), tag: "v9.9.9.9", manifest: Self::manifest_json("9.9.9.9", "v9.9.9.9", SETUP_URL, SHA, 1000), setup_size: 1000, include_signature: true, signature_over: None }
+        }
+
+        fn manifest_json(version: &str, tag: &str, url: &str, sha: &str, size: i64) -> String {
+            format!(
+                r#"{{"schemaVersion":1,"version":"{version}","tag":"{tag}","assetName":"FastTaskMgr-Setup.exe","downloadUrl":"{url}","sha256":"{sha}","sizeBytes":{size},"createdUtc":"2026-06-29T00:00:00.0000000Z"}}"#
+            )
+        }
+
+        fn pem(&self) -> String {
+            crypto::encode_public_key_pem(&self.key.public_key().expect("public key"))
+        }
+
+        fn server(&self) -> FakeServer {
+            let mut assets = vec![format!(r#"{{"name":"FastTaskMgr-Setup.exe","browser_download_url":"{SETUP_URL}","size":{}}}"#, self.setup_size)];
+            assets.push(format!(r#"{{"name":"FastTaskMgr-Setup.exe.manifest.json","browser_download_url":"{MANIFEST_URL}","size":300}}"#));
+            if self.include_signature {
+                assets.push(format!(r#"{{"name":"FastTaskMgr-Setup.exe.manifest.sig","browser_download_url":"{SIGNATURE_URL}","size":256}}"#));
+            }
+            let release = format!(r#"{{"tag_name":"{}","html_url":"https://github.com/x/y/releases/tag/t","assets":[{}],"extra":true}}"#, self.tag, assets.join(","));
+            let signed = self.signature_over.clone().unwrap_or_else(|| self.manifest.clone().into_bytes());
+            FakeServer(HashMap::from([
+                (latest_release_api(), (200, release.into_bytes())),
+                (MANIFEST_URL.to_string(), (200, self.manifest.clone().into_bytes())),
+                (SIGNATURE_URL.to_string(), (200, self.key.sign(&signed).expect("signature"))),
+            ]))
+        }
+
+        fn check(&self, current: &str) -> UpdateCheckResult {
+            check_release(&self.server(), Version::parse(current).expect("version"), &self.pem())
+        }
+    }
+
+    #[test]
+    fn versions_parse_like_release_tags() {
+        assert_eq!(Version::parse("v0.1.0.46"), Some(Version([0, 1, 0, 46])));
+        assert_eq!(Version::parse("1.2"), Some(Version([1, 2, 0, 0])));
+        assert_eq!(Version::parse(" V2.0.1 "), Some(Version([2, 0, 1, 0])));
+        assert_eq!(Version::parse("1"), None);
+        assert_eq!(Version::parse("1.2.3.4.5"), None);
+        assert_eq!(Version::parse("1.x"), None);
+        assert_eq!(Version::parse("1..2"), None);
+        assert_eq!(Version::parse("1.-2"), None);
+        assert!(Version::parse("0.2.0.0") > Version::parse("0.1.0.46"));
+        assert!(Version::parse("0.1.0.100") > Version::parse("0.1.0.46"));
+        assert_eq!(Version([0, 2, 0, 0]).to_string(), "0.2.0.0");
+    }
+
+    #[test]
+    fn a_newer_signed_release_can_be_downloaded() {
+        let result = Release::new().check("0.2.0.0");
+        assert!(result.is_update_available && result.can_download && result.can_install);
+        assert_eq!(result.message, "Update available.");
+        assert_eq!(result.download_url.as_deref(), Some(SETUP_URL));
+        assert_eq!(result.asset_sha256.as_deref(), Some(SHA));
+        assert_eq!(result.asset_size_bytes, 1000);
+        assert_eq!(result.latest_version_text, "v9.9.9.9");
+    }
+
+    #[test]
+    fn the_current_release_is_installable_but_not_an_update() {
+        let result = Release::new().check("9.9.9.9");
+        assert!(!result.is_update_available && !result.can_download && result.can_install);
+        assert_eq!(result.message, "FastTaskMgr is up to date.");
+        let newer = Release::new().check("10.0");
+        assert!(!newer.is_update_available && newer.can_install);
+    }
+
+    #[test]
+    fn untrusted_metadata_is_reported_but_never_offered() {
+        let rejected = |release: Release, reason: &str| {
+            let result = release.check("0.2.0.0");
+            assert!(result.is_update_available, "{reason}");
+            assert!(!result.can_download && !result.can_install && result.download_url.is_none() && result.asset_sha256.is_none(), "{reason}");
+            assert_eq!(result.message, format!("Update found, but manifest validation failed: {reason}."));
+        };
+
+        // Signed by someone else.
+        let mut release = Release::new();
+        let server = release.server();
+        let other_key = crypto::encode_public_key_pem(&crypto::TestKey::generate(2048).expect("key").public_key().expect("public"));
+        let result = check_release(&server, Version([0, 2, 0, 0]), &other_key);
+        assert!(!result.can_install && result.message.contains("manifest signature is invalid"));
+
+        // Manifest altered after signing.
+        release.signature_over = Some(b"something else".to_vec());
+        rejected(release, "manifest signature is invalid");
+
+        let mut release = Release::new();
+        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.8", SETUP_URL, SHA, 1000);
+        rejected(release, "manifest tag does not match release tag");
+
+        let mut release = Release::new();
+        release.manifest = Release::manifest_json("9.9.9.8", "v9.9.9.9", SETUP_URL, SHA, 1000);
+        rejected(release, "manifest version does not match release version");
+
+        let mut release = Release::new();
+        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.9", SETUP_URL, SHA, 999);
+        rejected(release, "manifest size does not match release asset");
+
+        let mut release = Release::new();
+        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.9", SETUP_URL, "abc", 1000);
+        rejected(release, "manifest SHA-256 is invalid");
+
+        let mut release = Release::new();
+        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.9", "https://evil.example/FastTaskMgr-Setup.exe", SHA, 1000);
+        rejected(release, "manifest download URL is invalid");
+
+        let mut release = Release::new();
+        release.manifest = release.manifest.replace("\"schemaVersion\":1", "\"schemaVersion\":2");
+        rejected(release, "manifest schema version is unsupported");
+
+        let mut release = Release::new();
+        release.manifest = release.manifest.replace("2026-06-29T00:00:00.0000000Z", "yesterday");
+        rejected(release, "manifest createdUtc is invalid");
+
+        let mut release = Release::new();
+        release.include_signature = false;
+        let result = release.check("0.2.0.0");
+        assert!(!result.can_download && !result.can_install);
+        assert_eq!(result.message, "Update found, but signed update assets are missing.");
+    }
+
+    #[test]
+    fn server_problems_become_readable_results() {
+        let current = Version([0, 2, 0, 0]);
+        let pem = PUBLIC_KEY_PEM;
+        let offline = check_release(&FakeServer(HashMap::new()), current, pem);
+        assert_eq!(offline.message, "Update check failed: offline");
+        assert_eq!(offline.latest_version_text, "Unknown");
+
+        let with = |status: u32, body: &str| check_release(&FakeServer(HashMap::from([(latest_release_api(), (status, body.as_bytes().to_vec()))])), current, pem);
+        assert_eq!(with(404, "{}").message, "No GitHub release was found.");
+        assert!(with(403, "{}").message.contains("status 403"));
+        assert_eq!(with(200, "{}").message, "GitHub returned an empty release response.");
+        assert_eq!(with(200, r#"{"tag_name":"nightly"}"#).message, "Latest release tag nightly is not a version.");
+        assert!(with(200, "not json").message.starts_with("Update check failed:"));
+        // A newer release with no assets at all.
+        let bare = with(200, r#"{"tag_name":"v9.0.0.0","assets":[]}"#);
+        assert!(bare.is_update_available && !bare.can_download);
+        assert_eq!(bare.message, "Update found, but signed update assets are missing.");
+    }
+
+    #[test]
+    fn download_urls_must_be_this_projects_release_assets() {
+        assert!(is_expected_download_url(SETUP_URL, "v9.9.9.9"));
+        assert!(is_expected_download_url(&SETUP_URL.replace("https://github.com", "HTTPS://GitHub.com"), "v9.9.9.9"));
+        assert!(!is_expected_download_url(&SETUP_URL.replace("https", "http"), "v9.9.9.9"));
+        assert!(!is_expected_download_url(SETUP_URL, "v9.9.9.8"));
+        assert!(!is_expected_download_url(&SETUP_URL.replace("github.com", "github.com.evil.example"), "v9.9.9.9"));
+        assert!(!is_expected_download_url(&SETUP_URL.replace("rockenrooster", "someone"), "v9.9.9.9"));
+        assert!(!is_expected_download_url(&format!("{SETUP_URL}?x=1"), "v9.9.9.9"));
+        assert!(!is_expected_download_url("https://github.com", "v9.9.9.9"));
+        assert!(!is_expected_download_url("", "v9.9.9.9"));
+    }
+
+    #[test]
+    fn timestamps() {
+        for good in ["2026-06-29T00:00:00.0000000Z", "2026-06-29T12:34:56Z", "2026-06-29T12:34:56+02:00", "2026-06-29 12:34", "2026-11-24T06:54:12.123-08:00"] {
+            assert!(looks_like_timestamp(good), "{good}");
+        }
+        for bad in ["", "yesterday", "2026-13-01T00:00:00Z", "2026-06-29", "2026-06-29T25:00:00Z", "2026-06-29T00:00:00.Z", "2026-06-29T00:00:00+0200", "2026-06-29T00:00:00Zjunk"] {
+            assert!(!looks_like_timestamp(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_downloaded_file_is_checked_against_the_manifest() {
+        let directory = std::env::temp_dir().join(format!("ftm-update-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("dir");
+        let path = directory.join("setup.bin");
+        fs::write(&path, b"installer bytes").expect("write");
+        let hash = crypto::hex(&crypto::sha256(b"installer bytes").expect("hash"));
+
+        let mut result = UpdateCheckResult::error(Version::default(), String::new());
+        result.asset_size_bytes = 15;
+        result.asset_sha256 = Some(hash.to_uppercase());
+        assert!(validate_downloaded_file(&path, &result).is_ok());
+
+        result.asset_size_bytes = 16;
+        assert_eq!(validate_downloaded_file(&path, &result).expect_err("size").message, "Downloaded update size does not match the signed manifest.");
+        result.asset_size_bytes = 15;
+        result.asset_sha256 = Some(SHA.into());
+        assert_eq!(validate_downloaded_file(&path, &result).expect_err("hash").message, "Downloaded update hash does not match the signed manifest.");
+        result.asset_sha256 = None;
+        assert_eq!(validate_downloaded_file(&path, &result).expect_err("metadata").message, "Update metadata is incomplete.");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_service_refuses_to_download_or_install_without_a_trusted_check() {
+        let service = UpdateService::new(Version([0, 2, 0, 0]));
+        assert_eq!(service.download_latest().expect_err("no check").message, "Check for updates before downloading.");
+        assert!(!service.is_checking() && !service.is_downloading() && !service.is_update_available());
+        assert!(service.install_downloaded_update(Path::new("C:\\no\\such\\setup.exe")).is_err());
+    }
+}
