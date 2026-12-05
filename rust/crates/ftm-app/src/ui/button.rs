@@ -170,9 +170,7 @@ pub fn draw(item: &DRAWITEMSTRUCT) {
         } else {
             theme.panel
         };
-        let border = if kind == ButtonKind::Nav as isize {
-            back
-        } else if (hot || pressed) && !disabled {
+        let border = if (hot || pressed) && !disabled {
             theme.accent
         } else {
             theme.border

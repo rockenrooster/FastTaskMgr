@@ -4,7 +4,8 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
-- Add upcoming user-visible changes here before tagging a release.
+### Fixed
+- The page buttons on the left and the Performance tiles have borders, which turn the accent color on hover.
 
 ## 0.2.0.0 - 2026-12-05
 
