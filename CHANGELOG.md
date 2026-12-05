@@ -7,9 +7,9 @@ All notable changes to FastTaskMgr are documented here.
 ### Changed
 - FastTaskMgr Rust is FastTaskMgr rewritten in Rust on plain Win32. It needs no .NET Desktop Runtime: the app is a single executable of under 1 MB.
 - It installs beside the .NET FastTaskMgr as a separate app, `FastTaskMgrRust.exe` in `C:\Program Files\FastTaskMgr Rust`, with its own Start menu entry, settings and updates, and both can run at once. The first run copies the .NET app's settings, except "Always start as admin". Updates come from FastTaskMgr Rust releases (tagged `rust-v…`) only.
-- Starts about four times faster: the first complete window paints about 70 ms after launch instead of about 275 ms (on a 32-thread machine).
-- Uses about a seventh of the memory: about 7 MB private and 24 MB working set instead of 50 MB and 108 MB.
-- The Performance page uses about half the CPU it did. On the Processes page most of the remaining cost is the system's own process snapshot.
+- Compared with FastTaskMgr 0.1.0.46 on the same 32-thread machine, it shows its first complete window 3.5 to 7 times sooner: 75 ms after launch instead of 265 ms on the Processes page, and 55 ms instead of 392 ms on the Performance page.
+- It uses about a quarter of the memory: 5.1 MB instead of 22.6 MB on the Processes page (Task Manager's Memory column), and 8.8 MB instead of 31 MB after opening every page.
+- It uses less CPU time on every page: 5 ms per second instead of 29 on the Performance page, 13 instead of 30 on the Processes page (where most of the cost is the system's own process snapshot), and 1.5 instead of 9 to 10 while minimized.
 - Performance data no longer goes through the Windows performance-counter library: disk activity comes from each disk's own counters, the CPU clock from the kernel, and GPU utilization and thermal zones from the counter sets directly. All of it is there from the first second, with no warm-up.
 - Graphs keep a fixed time axis with the newest sample on the right, like Task Manager, instead of stretching a short history across the graph.
 - The window follows each monitor's display scaling instead of being stretched by Windows on a monitor with a different scale.

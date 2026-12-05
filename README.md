@@ -38,17 +38,22 @@ FastTaskMgr Rust and the .NET FastTaskMgr can be installed and run at the same t
 
 ## Footprint
 
-Measured on a Ryzen 9 5950X (32 threads, about 450 processes), window 1180x760, normal update speed:
+Both apps measured one after the other on a Ryzen 9 5950X (32 threads, about 460 processes) with the same settings: window 1180x760, Normal update speed. Medians of 10 launches for startup and 3 runs of 15 seconds for the rest (5 December 2026):
 
-| | FastTaskMgr (.NET) | FastTaskMgr Rust |
+| | FastTaskMgr (.NET) 0.1.0.46 | FastTaskMgr Rust 0.2.0.0 |
 | --- | --- | --- |
-| Launch to first complete frame | about 275 ms | about 70 ms |
-| Private memory | about 50 MB | about 7 MB |
-| Working set | about 108 MB | about 24 MB |
-| CPU, Performance page open | about 11 ms per second | about 5 ms per second |
-| Download | 1.3 MB plus the .NET Desktop Runtime | under 1 MB, nothing else |
+| Launch to first complete frame, Processes page | 265 ms | 75 ms |
+| Launch to first complete frame, Performance page | 392 ms | 55 ms |
+| Memory (private working set), Processes page | 22.6 MB | 5.1 MB |
+| Memory after opening every page | 31.0 MB | 8.8 MB |
+| Working set, Processes page | 82.5 MB | 24.1 MB |
+| CPU time, Processes page | 29.9 ms per second | 13.3 ms per second |
+| CPU time, Performance page | 29.3 ms per second | 5.0 ms per second |
+| CPU time, minimized | 9 to 10 ms per second | 1.5 ms per second |
+| Handles and threads, Processes page | 545 and 20 | 226 and 7 |
+| On disk | 1.25 MB, plus the .NET Desktop Runtime (171 MB) | 0.96 MB, nothing else |
 
-On the Processes page most of the remaining cost is the system's own process snapshot (about 7 ms of kernel time per refresh on that machine), which every task manager pays.
+On the Processes, Details and Users pages much of the remaining cost is the Windows process snapshot, which both apps take once a second.
 
 ## Download
 
