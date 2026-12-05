@@ -8,12 +8,13 @@ use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BS_OWNERDRAW, GWLP_USERDATA, GetWindowLongPtrW, SetWindowLongPtrW, WM_MOUSEMOVE, WM_NCDESTROY, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    BN_CLICKED, BS_OWNERDRAW, GWLP_USERDATA, GetWindowLongPtrW, SetWindowLongPtrW, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WS_CHILD,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows_sys::w;
 
 use super::gdi::{draw_text, fill, frame, rgb, set_text_style, text_width};
-use super::win::{create_control, get_text, invalidate};
+use super::win::{create_control, get_text, hiword, invalidate, loword};
 use crate::app::app;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,13 @@ pub fn toggle(hwnd: HWND) {
     set_checked(hwnd, !is_checked(hwnd));
 }
 
+/// The control id when a WM_COMMAND is a click (mouse or space bar). The second click of a
+/// double-click on an owner-drawn button arrives as BN_DOUBLECLICKED instead, so a toolbar
+/// action runs once however fast it is clicked. Check boxes still toggle on both clicks.
+pub fn clicked(wparam: WPARAM) -> Option<i32> {
+    (hiword(wparam) == BN_CLICKED).then(|| loword(wparam) as i32)
+}
+
 /// Shows or hides the small dot that flags something waiting (an update).
 pub fn set_marker(hwnd: HWND, marker: bool) {
     set_flag(hwnd, MARKER, marker);
@@ -88,14 +96,14 @@ pub fn preferred_width(hwnd: HWND) -> i32 {
         width
     };
     if state(hwnd) & KIND_MASK == ButtonKind::Check as isize {
-        return check_box_size(metrics.px(1)) + metrics.px(8) + width + metrics.px(6);
+        return metrics.px(CHECK_BOX) + metrics.px(8) + width + metrics.px(6);
     }
     (width + metrics.px(22)).max(metrics.px(75))
 }
 
-fn check_box_size(one: i32) -> i32 {
-    16 * one
-}
+/// Check box square at 100% scale. Scaled as a whole: 16 times a rounded 1 px is too big
+/// at fractional scales.
+const CHECK_BOX: i32 = 16;
 
 // Owner-drawn buttons are not told about hovering, so track it here.
 unsafe extern "system" fn hover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
@@ -107,6 +115,11 @@ unsafe extern "system" fn hover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 TrackMouseEvent(&mut track);
             }
             WM_MOUSELEAVE => set_flag(hwnd, HOT, false),
+            // A standard check box toggles on each click of a double-click; an owner-drawn
+            // button would only report the second one as a double-click.
+            WM_LBUTTONDBLCLK if state(hwnd) & KIND_MASK == ButtonKind::Check as isize => {
+                return DefSubclassProc(hwnd, WM_LBUTTONDOWN, wparam, lparam);
+            }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(hover_proc), 1);
             }
@@ -213,7 +226,7 @@ fn draw_check(item: &DRAWITEMSTRUCT, flags: isize) {
     // The parent's background, so the control blends into the page.
     fill(hdc, &bounds, theme.back);
 
-    let size = check_box_size(metrics.px(1));
+    let size = metrics.px(CHECK_BOX);
     let top = bounds.top + (bounds.bottom - bounds.top - size) / 2;
     let boxed = RECT { left: bounds.left + metrics.px(1), top, right: bounds.left + metrics.px(1) + size, bottom: top + size };
     let box_back = if checked && !disabled {

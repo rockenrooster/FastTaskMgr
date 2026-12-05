@@ -28,7 +28,7 @@ use crate::ui::button::{self, ButtonKind};
 use crate::ui::gdi::rgb;
 use crate::ui::paint::paint_buffered;
 use crate::ui::theme::{ControlStyle, style_control};
-use crate::ui::win::{self, PANEL_CLASS, WindowProc, client_size, create_control, hiword, invalidate, loword, message_box, move_window, rect, send, set_font};
+use crate::ui::win::{self, PANEL_CLASS, WindowProc, client_size, create_control, hiword, invalidate, message_box, move_window, rect, send, set_font};
 
 const ID_DEFAULT_PAGE: i32 = 101;
 const ID_UPDATE_SPEED: i32 = 102;
@@ -632,20 +632,20 @@ impl WindowProc for SettingsPage {
                 Some(0)
             }
             WM_COMMAND => {
-                let id = loword(wparam) as i32;
-                match id {
-                    ID_SAVE => self.save(),
-                    ID_CHECK_UPDATES => self.check_for_updates(),
-                    ID_DOWNLOAD_UPDATE => self.download_and_install(false),
-                    ID_INSTALL => self.download_and_install(true),
-                    _ => {
+                match button::clicked(wparam) {
+                    Some(ID_SAVE) => self.save(),
+                    Some(ID_CHECK_UPDATES) => self.check_for_updates(),
+                    Some(ID_DOWNLOAD_UPDATE) => self.download_and_install(false),
+                    Some(ID_INSTALL) => self.download_and_install(true),
+                    Some(id) => {
                         if let Some(controls) = self.controls.get() {
                             let check = controls.check(id);
-                            if !check.is_null() && hiword(wparam) == 0 {
+                            if !check.is_null() {
                                 button::toggle(check);
                             }
                         }
                     }
+                    None => {}
                 }
                 Some(0)
             }

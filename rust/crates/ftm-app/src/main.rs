@@ -102,7 +102,7 @@ fn run(args: &[String]) -> i32 {
     let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
     unsafe { InitCommonControlsEx(&controls) };
 
-    let dpi = unsafe { GetDpiForSystem() };
+    let dpi = dev::dpi_override().unwrap_or_else(|| unsafe { GetDpiForSystem() });
     let icon = load_icon(unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) });
     let small_icon = load_icon(unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) });
     register_class(PANEL_CLASS, null_mut());

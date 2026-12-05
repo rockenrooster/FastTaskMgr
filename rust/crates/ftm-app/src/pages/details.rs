@@ -21,11 +21,11 @@ use ftm_core::win::{shell, to_wide};
 use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, TOOLBAR_HEIGHT, TOOLBAR_PADDING, BUTTON_HEIGHT, Toolbar, cmp_f64, cmp_text, common_message, has, number_contains};
 use crate::app::app;
 use crate::dialogs::affinity;
-use crate::ui::button::ButtonKind;
+use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
 use crate::ui::table::{Column, column, column_desc};
 use crate::ui::theme::{ControlStyle, style_control};
-use crate::ui::win::{self, PANEL_CLASS, WindowProc, client_rect, create_control, loword, message_box, move_window, rect, send, set_font, x_of, y_of};
+use crate::ui::win::{self, PANEL_CLASS, WindowProc, client_rect, create_control, message_box, move_window, rect, send, set_font, x_of, y_of};
 
 const ID_END: i32 = 101;
 const ID_OPEN_LOCATION: i32 = 102;
@@ -355,8 +355,8 @@ impl WindowProc for DetailsPage {
             }
             WM_COMMAND => {
                 // The priority list only reports selection changes; nothing to do until "Set priority".
-                if loword(wparam) as i32 != ID_PRIORITY {
-                    self.command(loword(wparam) as i32);
+                if let Some(id) = button::clicked(wparam).filter(|id| *id != ID_PRIORITY) {
+                    self.command(id);
                 }
                 Some(0)
             }

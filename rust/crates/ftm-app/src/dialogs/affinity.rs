@@ -17,7 +17,7 @@ use crate::app::app;
 use crate::pages::common_message;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::theme::style_frame;
-use crate::ui::win::{self, PANEL_CLASS, WindowProc, loword, message_box, move_window, rect};
+use crate::ui::win::{self, PANEL_CLASS, WindowProc, message_box, move_window, rect};
 
 const ID_ALL: i32 = 50;
 const ID_CPU_BASE: i32 = 100;
@@ -62,7 +62,10 @@ impl WindowProc for Dialog {
         }
         match msg {
             WM_COMMAND => {
-                match loword(wparam) as i32 {
+                let Some(id) = button::clicked(wparam) else {
+                    return Some(0);
+                };
+                match id {
                     IDOK => self.apply(hwnd),
                     IDCANCEL => self.done.set(true),
                     ID_ALL => {

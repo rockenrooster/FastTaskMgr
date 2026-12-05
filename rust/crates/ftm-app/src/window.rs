@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HICON, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, KillTimer, MINMAXINFO, MSG, PostQuitMessage, RegisterWindowMessageW,
     SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_SYSKEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
     UIS_SET, UISF_HIDEACCEL, UISF_HIDEFOCUS, WM_CHANGEUISTATE, WM_SYSCOLORCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_sys::w;
@@ -74,6 +74,8 @@ pub struct MainWindow {
     spare_rows: RefCell<Vec<ProcRow>>,
     affinity_pending: RefCell<Vec<u32>>,
     last_focus: Cell<HWND>,
+    /// A key went to the window; focus cues may show from then on.
+    keyboard_used: Cell<bool>,
     small_icon: HICON,
     taskbar_created: u32,
     tray_shown: Cell<bool>,
@@ -100,6 +102,7 @@ impl MainWindow {
             spare_rows: RefCell::new(Vec::new()),
             affinity_pending: RefCell::new(Vec::new()),
             last_focus: Cell::new(std::ptr::null_mut()),
+            keyboard_used: Cell::new(false),
             small_icon,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             tray_shown: Cell::new(false),
@@ -113,7 +116,7 @@ impl MainWindow {
         instance::allow_activation(hwnd);
 
         // The window can land on a monitor with another scale than the system's.
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = dev::dpi_override().unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) });
         if dpi != 0 && dpi != app().metrics.get().dpi {
             let previous = app().metrics.replace(Metrics::create(dpi));
             previous.destroy();
@@ -584,6 +587,9 @@ impl MainWindow {
 
     /// Keyboard shortcuts that work anywhere in the window. True when the key was used.
     pub fn translate_key(&self, msg: &MSG) -> bool {
+        if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+            self.keyboard_used.set(true);
+        }
         if msg.message != WM_KEYDOWN {
             return false;
         }
@@ -702,6 +708,10 @@ impl WindowProc for MainWindow {
                 self.on_command(loword(wparam) as i32, hiword(wparam));
                 Some(0)
             }
+            // A button set up later (pages are built on first use) resets the focus cues from
+            // the system's last input, which may be a key pressed in another window or the
+            // Ctrl+Shift+Esc that started the app. Cues only show once keys are used here.
+            WM_CHANGEUISTATE if loword(wparam) != UIS_SET && !self.keyboard_used.get() => Some(0),
             WM_DRAWITEM => crate::pages::common_message(hwnd, msg, wparam, lparam),
             WM_CTLCOLOREDIT => Some(control_colors(wparam as HDC, true)),
             WM_ACTIVATE => {

@@ -42,7 +42,7 @@ function Get-CurrentVersion {
 
 function Set-ProjectVersion {
     if ($useRust) {
-        Set-Content $rustVersionPath -Value $Version
+        [System.IO.File]::WriteAllText($rustVersionPath, "$Version`n")
         return
     }
 

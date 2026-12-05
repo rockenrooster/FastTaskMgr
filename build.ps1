@@ -101,7 +101,7 @@ else {
 }
 
 # The executable's version resource and update checks read this file at build time.
-Set-Content $versionPath -Value $newVersion
+[System.IO.File]::WriteAllText($versionPath, "$newVersion`n")
 
 RunCargo build --release --locked --manifest-path (Join-Path $rustDir "Cargo.toml") -p ftm-app
 $builtExe = Join-Path $rustDir "target\release\FastTaskMgr.exe"

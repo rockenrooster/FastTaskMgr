@@ -16,10 +16,10 @@ use ftm_core::win::shell;
 
 use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, Toolbar, cmp_f64, cmp_text, common_message, has, layout_table_page, number_contains};
 use crate::app::app;
-use crate::ui::button::ButtonKind;
+use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
 use crate::ui::table::{Column, column, column_desc};
-use crate::ui::win::{self, PANEL_CLASS, WindowProc, loword, message_box, rect, x_of, y_of};
+use crate::ui::win::{self, PANEL_CLASS, WindowProc, message_box, rect, x_of, y_of};
 
 const ID_END: i32 = 101;
 const ID_RESTART_EXPLORER: i32 = 102;
@@ -258,7 +258,9 @@ impl WindowProc for ProcessesPage {
                 Some(0)
             }
             WM_COMMAND => {
-                self.command(loword(wparam) as i32);
+                if let Some(id) = button::clicked(wparam) {
+                    self.command(id);
+                }
                 Some(0)
             }
             WM_NOTIFY => match parts.grid.notify(lparam) {

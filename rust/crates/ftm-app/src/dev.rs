@@ -9,6 +9,13 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
 use ftm_core::settings::{data_dir, dev_instance};
 
+/// A development instance can be told to lay itself out for another display scale
+/// (`FASTTASKMGR_DEV_DPI=144` for 150%), to check layouts without changing the system's.
+pub fn dpi_override() -> Option<u32> {
+    dev_instance()?;
+    std::env::var("FASTTASKMGR_DEV_DPI").ok()?.trim().parse().ok().filter(|dpi| (96..=480).contains(dpi))
+}
+
 fn ticks(time: FILETIME) -> u64 {
     ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
 }

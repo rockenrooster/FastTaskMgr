@@ -13,9 +13,9 @@ use ftm_core::users::{self, UserSessionRow};
 
 use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, Toolbar, cmp_f64, cmp_text, common_message, has, layout_table_page};
 use crate::app::{app, run_task};
-use crate::ui::button::ButtonKind;
+use crate::ui::button::{self, ButtonKind};
 use crate::ui::table::{Column, column, column_desc};
-use crate::ui::win::{self, PANEL_CLASS, WindowProc, loword, message_box, rect};
+use crate::ui::win::{self, PANEL_CLASS, WindowProc, message_box, rect};
 
 const ID_DISCONNECT: i32 = 101;
 const ID_SIGN_OFF: i32 = 102;
@@ -129,10 +129,10 @@ impl WindowProc for UsersPage {
                 Some(0)
             }
             WM_COMMAND => {
-                match loword(wparam) as i32 {
-                    ID_DISCONNECT => self.act(false),
-                    ID_SIGN_OFF => self.act(true),
-                    ID_REFRESH => self.refresh(),
+                match button::clicked(wparam) {
+                    Some(ID_DISCONNECT) => self.act(false),
+                    Some(ID_SIGN_OFF) => self.act(true),
+                    Some(ID_REFRESH) => self.refresh(),
                     _ => {}
                 }
                 Some(0)
