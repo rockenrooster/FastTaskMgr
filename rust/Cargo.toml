@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/ftm-core", "crates/ftm-app"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = "0.101"
+
+# The app is syscall-bound, so the profile is tuned for a small, self-contained exe.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.dev]
+panic = "abort"

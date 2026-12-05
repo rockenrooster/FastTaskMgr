@@ -1,0 +1,13 @@
+[package]
+name = "ftm-app"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+description = "FastTaskMgr: the Win32 user interface."
+
+[[bin]]
+name = "FastTaskMgr"
+path = "src/main.rs"
+
+[dependencies]
+ftm-core = { path = "../ftm-core" }

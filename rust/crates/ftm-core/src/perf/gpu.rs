@@ -1,0 +1,490 @@
+//! GPU utilization, memory and temperature. Needs no elevation and no vendor library.
+//!
+//! * Utilization comes from the "GPU Engine" counter set (per-process running time of every
+//!   engine), read in one PerfLib call. Asking the graphics kernel engine by engine works
+//!   too and is kept as the fallback, but each of those queries reaches into the display
+//!   driver and measured about half a millisecond apiece on an AMD card.
+//! * Memory comes from the graphics kernel's segment statistics, which are cheap.
+//! * Temperature comes from the adapter performance data, the source Task Manager uses.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use windows_sys::Wdk::Graphics::Direct3D::{
+    D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2, D3DKMT_NODEMETADATA, D3DKMT_QUERYADAPTERINFO,
+    D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMTCloseAdapter,
+    D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, DXGK_ENGINE_TYPE_OTHER, KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_NODEMETADATA,
+};
+use windows_sys::Win32::Foundation::LUID;
+
+use crate::win::from_wide_nul;
+use crate::win::perflib::{GPU_ENGINE_RUNNING_TIME, PerfQuery};
+use crate::win::registry::{Hive, RegKey, TYPE_BINARY, TYPE_DWORD, TYPE_QWORD, TYPE_SZ, View, utf16_units};
+
+const MAX_ADAPTERS: usize = 16;
+const ADAPTER_REFRESH: Duration = Duration::from_secs(30);
+
+/// Engine type names as they appear in the counters' instance names.
+const ENGINE_TYPE_NAMES: [&str; 10] = ["Other", "3D", "VideoDecode", "VideoEncode", "VideoProcessing", "SceneAssembly", "Copy", "Overlay", "Crypto", "VideoCodec"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuInfo {
+    pub name: String,
+    pub dedicated_memory_total_bytes: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GpuReading {
+    /// Utilization of the busiest engine type, summed across that type's engines.
+    pub busiest_percent: f64,
+    pub dedicated_bytes: i64,
+    pub shared_bytes: i64,
+    /// Engine instances seen; zero means the system reports no GPU engines at all.
+    pub engine_count: u32,
+}
+
+/// Sums utilization per engine type ("3D", "Copy", ...) and reports the busiest type.
+#[derive(Default)]
+pub struct EngineTotals {
+    by_type: Vec<(Vec<u16>, f64)>,
+    pub instance_count: u32,
+}
+
+impl EngineTotals {
+    pub fn clear(&mut self) {
+        for (_, sum) in &mut self.by_type {
+            *sum = 0.0;
+        }
+        self.instance_count = 0;
+    }
+
+    /// `instance` is a counter instance name such as
+    /// `pid_1234_luid_0x0_0x1A2B_phys_0_eng_0_engtype_3D`.
+    pub fn add(&mut self, instance: &[u16], percent: f64) {
+        self.instance_count += 1;
+        let engine_type = engine_type_of(instance);
+        let percent = percent.max(0.0);
+        match self.by_type.iter_mut().find(|(known, _)| known.as_slice() == engine_type) {
+            Some((_, sum)) => *sum += percent,
+            None => self.by_type.push((engine_type.to_vec(), percent)),
+        }
+    }
+
+    pub fn busiest(&self) -> f64 {
+        self.by_type.iter().map(|(_, sum)| *sum).fold(0.0, f64::max)
+    }
+}
+
+fn engine_type_of(instance: &[u16]) -> &[u16] {
+    const MARKER: [u16; 8] = [b'e' as u16, b'n' as u16, b'g' as u16, b't' as u16, b'y' as u16, b'p' as u16, b'e' as u16, b'_' as u16];
+    match instance.windows(MARKER.len()).position(|window| window == MARKER) {
+        Some(start) => &instance[start + MARKER.len()..],
+        None => instance,
+    }
+}
+
+/// Busiest engine type of a set of (instance name, percent) samples.
+pub fn busiest_engine_percent<'a>(samples: impl IntoIterator<Item = (&'a str, f64)>) -> f64 {
+    let mut totals = EngineTotals::default();
+    for (name, percent) in samples {
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        totals.add(&wide, percent);
+    }
+    totals.busiest()
+}
+
+/// Utilization from the "GPU Engine" counter set: one call returns the running time of
+/// every engine on behalf of every process.
+struct EngineCounters {
+    query: PerfQuery,
+    // Running time at the previous collection, by a hash of the instance name, with the
+    // collection it was seen in. Per-instance deltas matter: summing raw times first would
+    // drop to zero for a tick whenever any GPU-using process exits.
+    last: HashMap<u64, (u64, u64)>,
+    last_time: i64,
+    generation: u64,
+    totals: EngineTotals,
+}
+
+impl EngineCounters {
+    fn open() -> Option<Self> {
+        Some(Self { query: PerfQuery::open(&GPU_ENGINE_RUNNING_TIME)?, last: HashMap::new(), last_time: 0, generation: 0, totals: EngineTotals::default() })
+    }
+
+    /// (busiest engine type percent, engine instance count)
+    fn sample(&mut self) -> Option<(f64, u32)> {
+        let Self { query, last, last_time, generation, totals } = self;
+        let collection = query.collect()?;
+        let elapsed = if *last_time == 0 { 0.0 } else { (collection.time_100ns - *last_time) as f64 };
+        *last_time = collection.time_100ns;
+        *generation += 1;
+        let current = *generation;
+
+        totals.clear();
+        collection.for_each(|name, running_time| {
+            let entry = last.entry(fnv1a(name)).or_insert((running_time, 0));
+            let percent = if elapsed > 0.0 && entry.1 + 1 == current { running_time.saturating_sub(entry.0) as f64 / elapsed * 100.0 } else { 0.0 };
+            *entry = (running_time, current);
+            totals.add(name, percent);
+        });
+
+        if last.len() > totals.instance_count as usize {
+            last.retain(|_, entry| entry.1 == current);
+        }
+        Some((totals.busiest(), totals.instance_count))
+    }
+}
+
+fn fnv1a(text: &[u16]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for unit in text {
+        hash = (hash ^ *unit as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+enum EngineSource {
+    Unprobed,
+    Counters(EngineCounters),
+    /// The counter set is missing: ask the graphics kernel for each engine.
+    Kernel,
+}
+
+struct Node {
+    /// Index into `GpuSampler::kernel_groups`.
+    group: usize,
+    last_running_time: Option<i64>,
+}
+
+struct Adapter {
+    luid: LUID,
+    nodes: Vec<Node>,
+    segment_count: u32,
+}
+
+pub struct GpuSampler {
+    engines: EngineSource,
+    adapters: Vec<Adapter>,
+    kernel_groups: Vec<String>,
+    kernel_sums: Vec<f64>,
+    refreshed: Option<Instant>,
+    last_sample: Option<Instant>,
+}
+
+impl Default for GpuSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuSampler {
+    pub fn new() -> Self {
+        Self { engines: EngineSource::Unprobed, adapters: Vec::new(), kernel_groups: Vec::new(), kernel_sums: Vec::new(), refreshed: None, last_sample: None }
+    }
+
+    /// Uses the graphics kernel for utilization even when the counter set exists (probe only).
+    pub fn with_kernel_engines() -> Self {
+        Self { engines: EngineSource::Kernel, ..Self::new() }
+    }
+
+    /// `None` when the system reports no GPU engines at all.
+    pub fn sample(&mut self) -> Option<GpuReading> {
+        if matches!(self.engines, EngineSource::Unprobed) {
+            self.engines = EngineCounters::open().map_or(EngineSource::Kernel, EngineSource::Counters);
+        }
+        if self.refreshed.is_none_or(|at| at.elapsed() >= ADAPTER_REFRESH) {
+            self.refresh_adapters();
+        }
+
+        let mut reading = GpuReading::default();
+        match &mut self.engines {
+            EngineSource::Counters(counters) => {
+                if let Some((busiest, instances)) = counters.sample() {
+                    reading.busiest_percent = busiest.clamp(0.0, 100.0);
+                    reading.engine_count = instances;
+                }
+            }
+            _ => self.sample_kernel_engines(&mut reading),
+        }
+
+        for adapter in &self.adapters {
+            for segment in 0..adapter.segment_count {
+                if let Some((resident, aperture)) = query_segment(adapter.luid, segment) {
+                    // Aperture segments are system memory shared with the GPU.
+                    if aperture {
+                        reading.shared_bytes += resident;
+                    } else {
+                        reading.dedicated_bytes += resident;
+                    }
+                }
+            }
+        }
+
+        (reading.engine_count > 0).then_some(reading)
+    }
+
+    fn sample_kernel_engines(&mut self, reading: &mut GpuReading) {
+        let now = Instant::now();
+        let elapsed_100ns = self.last_sample.map_or(0.0, |last| (now - last).as_secs_f64() * 10_000_000.0);
+        self.last_sample = Some(now);
+        self.kernel_sums.clear();
+        self.kernel_sums.resize(self.kernel_groups.len(), 0.0);
+
+        for adapter in &mut self.adapters {
+            for (node_id, node) in adapter.nodes.iter_mut().enumerate() {
+                reading.engine_count += 1;
+                let Some(running_time) = query_node_running_time(adapter.luid, node_id as u32) else {
+                    continue;
+                };
+                if let Some(last) = node.last_running_time.filter(|_| elapsed_100ns > 0.0) {
+                    self.kernel_sums[node.group] += ((running_time - last).max(0) as f64 / elapsed_100ns * 100.0).clamp(0.0, 100.0);
+                }
+                node.last_running_time = Some(running_time);
+            }
+        }
+        reading.busiest_percent = self.kernel_sums.iter().copied().fold(0.0, f64::max).clamp(0.0, 100.0);
+    }
+
+    fn refresh_adapters(&mut self) {
+        self.refreshed = Some(Instant::now());
+        let need_nodes = matches!(self.engines, EngineSource::Kernel);
+        let previous = std::mem::take(&mut self.adapters);
+        self.kernel_groups.clear();
+
+        for info in enumerate_adapters() {
+            let luid = info.AdapterLuid;
+            if let Some((node_count, segment_count)) = query_adapter_counts(luid) {
+                let mut nodes = Vec::new();
+                for node_id in 0..if need_nodes { node_count } else { 0 } {
+                    let name = query_engine_name(info.hAdapter, node_id);
+                    let group = match self.kernel_groups.iter().position(|known| *known == name) {
+                        Some(index) => index,
+                        None => {
+                            self.kernel_groups.push(name);
+                            self.kernel_groups.len() - 1
+                        }
+                    };
+                    // Keep the running time across refreshes so the next delta stays valid.
+                    let last_running_time = previous
+                        .iter()
+                        .find(|adapter| adapter.luid.LowPart == luid.LowPart && adapter.luid.HighPart == luid.HighPart)
+                        .and_then(|adapter| adapter.nodes.get(node_id as usize))
+                        .and_then(|node| node.last_running_time);
+                    nodes.push(Node { group, last_running_time });
+                }
+                self.adapters.push(Adapter { luid, nodes, segment_count });
+            }
+            close_adapter(info.hAdapter);
+        }
+    }
+}
+
+/// Enumerates display adapters. Every returned handle must be closed.
+fn enumerate_adapters() -> Vec<D3DKMT_ADAPTERINFO> {
+    let mut adapters: [D3DKMT_ADAPTERINFO; MAX_ADAPTERS] = unsafe { std::mem::zeroed() };
+    let mut enumeration = D3DKMT_ENUMADAPTERS2 { NumAdapters: MAX_ADAPTERS as u32, pAdapters: adapters.as_mut_ptr() };
+    if unsafe { D3DKMTEnumAdapters2(&mut enumeration) } != 0 {
+        return Vec::new();
+    }
+    adapters[..(enumeration.NumAdapters as usize).min(MAX_ADAPTERS)].to_vec()
+}
+
+fn close_adapter(handle: u32) {
+    let close = D3DKMT_CLOSEADAPTER { hAdapter: handle };
+    unsafe { D3DKMTCloseAdapter(&close) };
+}
+
+fn query_statistics(kind: i32, luid: LUID, id: u32) -> Option<Box<D3DKMT_QUERYSTATISTICS>> {
+    // The structure is large (about a kilobyte); keep it off the sampler loop's stack.
+    let mut query: Box<D3DKMT_QUERYSTATISTICS> = Box::new(unsafe { std::mem::zeroed() });
+    query.Type = kind;
+    query.AdapterLuid = luid;
+    // Node and segment queries share one union slot that holds the index.
+    query.Anonymous.QueryNode.NodeId = id;
+    (unsafe { D3DKMTQueryStatistics(&*query) } == 0).then_some(query)
+}
+
+/// (engine count, memory segment count)
+fn query_adapter_counts(luid: LUID) -> Option<(u32, u32)> {
+    let query = query_statistics(D3DKMT_QUERYSTATISTICS_ADAPTER, luid, 0)?;
+    let info = unsafe { &query.QueryResult.AdapterInformation };
+    Some((info.NodeCount.min(256), info.NbSegments.min(256)))
+}
+
+/// Time the engine has spent running, in 100 ns units, across all processes.
+fn query_node_running_time(luid: LUID, node: u32) -> Option<i64> {
+    let query = query_statistics(D3DKMT_QUERYSTATISTICS_NODE, luid, node)?;
+    Some(unsafe { query.QueryResult.NodeInformation.GlobalInformation.RunningTime })
+}
+
+/// (bytes resident, is an aperture segment)
+fn query_segment(luid: LUID, segment: u32) -> Option<(i64, bool)> {
+    let query = query_statistics(D3DKMT_QUERYSTATISTICS_SEGMENT, luid, segment)?;
+    let info = unsafe { &query.QueryResult.SegmentInformation };
+    Some((info.BytesResident.min(i64::MAX as u64) as i64, info.Aperture != 0))
+}
+
+/// The engine's type name: "3D", "Copy", ... or the driver's own name for engines of the
+/// catch-all type (for example "Compute 0").
+fn query_engine_name(adapter: u32, node: u32) -> String {
+    let mut metadata: D3DKMT_NODEMETADATA = unsafe { std::mem::zeroed() };
+    metadata.NodeOrdinalAndAdapterIndex = node & 0xFFFF; // low word: node ordinal; high word: physical adapter 0
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: adapter,
+        Type: KMTQAITYPE_NODEMETADATA,
+        pPrivateDriverData: (&mut metadata as *mut D3DKMT_NODEMETADATA).cast::<c_void>(),
+        PrivateDriverDataSize: size_of::<D3DKMT_NODEMETADATA>() as u32,
+    };
+    if unsafe { D3DKMTQueryAdapterInfo(&mut query) } != 0 {
+        return format!("node{node}");
+    }
+
+    let engine_type = metadata.NodeData.EngineType;
+    if engine_type == DXGK_ENGINE_TYPE_OTHER {
+        // The structure is packed, so the name is copied out before it is borrowed.
+        let name = metadata.NodeData.FriendlyName;
+        let friendly = from_wide_nul(&name);
+        if !friendly.is_empty() {
+            return friendly;
+        }
+    }
+    ENGINE_TYPE_NAMES.get(engine_type as usize).map_or_else(|| format!("type{engine_type}"), |name| name.to_string())
+}
+
+/// Hottest temperature any GPU reports through WDDM. `None` when no adapter reports one
+/// (integrated GPUs usually do not).
+pub fn query_temperature_celsius() -> Option<f64> {
+    let mut hottest: Option<f64> = None;
+    for info in enumerate_adapters() {
+        let mut data: D3DKMT_ADAPTER_PERFDATA = unsafe { std::mem::zeroed() };
+        data.PhysicalAdapterIndex = 0;
+        let mut query = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: info.hAdapter,
+            Type: KMTQAITYPE_ADAPTERPERFDATA,
+            pPrivateDriverData: (&mut data as *mut D3DKMT_ADAPTER_PERFDATA).cast::<c_void>(),
+            PrivateDriverDataSize: size_of::<D3DKMT_ADAPTER_PERFDATA>() as u32,
+        };
+        // Software adapters fail this query; a reported 0 means the GPU has no sensor.
+        if unsafe { D3DKMTQueryAdapterInfo(&mut query) } == 0 && data.Temperature > 0 {
+            let celsius = data.Temperature as f64 / 10.0;
+            hottest = Some(hottest.map_or(celsius, |known| known.max(celsius)));
+        }
+        close_adapter(info.hAdapter);
+    }
+    hottest
+}
+
+/// The adapter with the most dedicated memory, from the display class registry keys.
+pub fn read_gpu_info() -> Option<GpuInfo> {
+    let root = RegKey::open(Hive::LocalMachine, r"SYSTEM\CurrentControlSet\Control\Video", View::Default, false)?;
+    let mut best: Option<GpuInfo> = None;
+    for sub_key in root.subkey_names() {
+        let Some(key) = root.open_sub(&format!("{sub_key}\\0000"), false) else {
+            continue;
+        };
+
+        let mut name = registry_text(&key, "HardwareInformation.AdapterString");
+        if name.trim().is_empty() {
+            name = registry_text(&key, "DriverDesc");
+        }
+        if name.trim().is_empty() {
+            continue;
+        }
+
+        let total = registry_i64(&key, "HardwareInformation.qwMemorySize").max(registry_i64(&key, "HardwareInformation.MemorySize"));
+        if best.as_ref().is_none_or(|known| total > known.dedicated_memory_total_bytes) {
+            best = Some(GpuInfo { name, dedicated_memory_total_bytes: total });
+        }
+    }
+    best
+}
+
+fn registry_text(key: &RegKey, name: &str) -> String {
+    match key.get_raw(name) {
+        // Adapter strings stored as REG_BINARY are NUL padded and can have an odd length;
+        // decoding whole code units and stopping at the terminator drops the stray byte.
+        Some((TYPE_SZ | TYPE_BINARY, data)) => from_wide_nul(&utf16_units(&data)).trim().to_string(),
+        Some(_) => key.get_string(name).unwrap_or_default().trim().to_string(),
+        None => String::new(),
+    }
+}
+
+fn registry_i64(key: &RegKey, name: &str) -> i64 {
+    let Some((kind, data)) = key.get_raw(name) else {
+        return 0;
+    };
+    match (kind, data.len()) {
+        (TYPE_DWORD, 4..) | (TYPE_BINARY, 4..=7) => u32::from_le_bytes(data[..4].try_into().unwrap_or_default()) as i64,
+        (TYPE_QWORD, 8..) | (TYPE_BINARY, 8..) => u64::from_le_bytes(data[..8].try_into().unwrap_or_default()).min(i64::MAX as u64) as i64,
+        _ => 0,
+    }
+}
+
+/// Developer aid for the probe: adapters, their engines and what each kernel query costs.
+pub fn diagnostics() -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for info in enumerate_adapters() {
+        let luid = info.AdapterLuid;
+        if let Some((nodes, segments)) = query_adapter_counts(luid) {
+            let names: Vec<String> = (0..nodes).map(|node| query_engine_name(info.hAdapter, node)).collect();
+            let _ = writeln!(out, "adapter luid {:08x}:{:08x}: {nodes} engines, {segments} segments", luid.HighPart, luid.LowPart);
+            let _ = writeln!(out, "  engines: {}", names.join(", "));
+            let rounds = 10;
+            let started = Instant::now();
+            for _ in 0..rounds {
+                for node in 0..nodes {
+                    let _ = query_node_running_time(luid, node);
+                }
+            }
+            let node_micros = started.elapsed().as_secs_f64() * 1e6 / (rounds * nodes.max(1)) as f64;
+            let started = Instant::now();
+            for _ in 0..rounds {
+                for segment in 0..segments {
+                    let _ = query_segment(luid, segment);
+                }
+            }
+            let segment_micros = started.elapsed().as_secs_f64() * 1e6 / (rounds * segments.max(1)) as f64;
+            let _ = writeln!(out, "  per engine query {node_micros:.1} us, per segment query {segment_micros:.1} us");
+        }
+        close_adapter(info.hAdapter);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busiest_engine_type_sums_across_processes_and_ignores_negative_values() {
+        let busiest = busiest_engine_percent([
+            ("pid_1_luid_0_phys_0_eng_0_engtype_3D", 12.0),
+            ("pid_2_luid_0_phys_0_eng_0_engtype_3D", 8.0),
+            ("pid_3_luid_0_phys_0_eng_1_engtype_Compute_0", 55.0),
+            ("pid_4_luid_0_phys_0_eng_2_engtype_Copy", -10.0),
+        ]);
+        assert_eq!(busiest, 55.0);
+        assert_eq!(busiest_engine_percent([("a_engtype_3D", 30.0), ("b_engtype_3D", 45.0), ("c_engtype_Copy", 60.0)]), 75.0);
+        assert_eq!(busiest_engine_percent([]), 0.0);
+    }
+
+    #[test]
+    fn live_gpu_reading_is_sane() {
+        for mut sampler in [GpuSampler::new(), GpuSampler::with_kernel_engines()] {
+            let first = sampler.sample();
+            std::thread::sleep(Duration::from_millis(200));
+            let second = sampler.sample();
+            // Machines without any display adapter (some CI images) report nothing at all.
+            if let (Some(_), Some(reading)) = (first, second) {
+                assert!(reading.engine_count > 0);
+                assert!((0.0..=100.0).contains(&reading.busiest_percent));
+                assert!(reading.dedicated_bytes >= 0 && reading.shared_bytes >= 0);
+            }
+        }
+        if let Some(celsius) = query_temperature_celsius() {
+            assert!(celsius > 0.0 && celsius < 150.0);
+        }
+    }
+}
