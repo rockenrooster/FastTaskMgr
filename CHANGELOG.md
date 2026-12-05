@@ -4,7 +4,8 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
-- Add upcoming user-visible changes here before tagging a release.
+### Changed
+- Performance graphs fill their whole width from the start again, as in the .NET app: the history recorded so far is stretched across the graph until it is full, instead of filling in from the right over the first two minutes.
 
 ## 0.2.0.2 - 2026-12-05
 

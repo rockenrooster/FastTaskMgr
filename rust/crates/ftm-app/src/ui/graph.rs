@@ -1,5 +1,6 @@
-//! Utilization graphs: a rolling series drawn against a fixed time axis, newest on the
-//! right, the way Task Manager draws them.
+//! Utilization graphs: the history recorded so far, stretched across the whole width with
+//! the newest sample at the right edge, as the .NET app draws them. Once the history is
+//! full, every sample keeps a fixed slot.
 
 use std::cell::RefCell;
 
@@ -9,7 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
 use super::gdi::mix;
 use super::paint::Surface;
 use super::theme::{Metrics, Theme};
-use ftm_core::perf::{HISTORY_LENGTH, Series};
+use ftm_core::perf::Series;
 
 thread_local! {
     static POINTS: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) };
@@ -47,13 +48,10 @@ pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, line_c
                 };
                 points.clear();
                 let count = series.len();
-                let step = (width - 1) as f32 / (HISTORY_LENGTH - 1) as f32;
-                let right = (bounds.right - 1) as f32;
                 let floor = (bounds.bottom - 1) as f32;
                 for (index, value) in series.iter().enumerate() {
-                    let x = right - (count - 1 - index) as f32 * step;
                     let y = floor - value / 100.0 * (height - 1) as f32;
-                    points.push((x, y));
+                    points.push((sample_x(&bounds, index, count), y));
                 }
 
                 // The fill's top edge sits under the line, so it needs little precision.
@@ -69,6 +67,13 @@ pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, line_c
         let caption_bounds = RECT { left: bounds.left + inset, top: bounds.top + inset, right: bounds.right - 1, bottom: bounds.bottom - 1 };
         surface.draw_text(&caption_bounds, caption, metrics.font, theme.fore, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
+}
+
+/// Where sample `index` of `count` sits: the oldest at the left edge, the newest at the right,
+/// evenly spaced, so a graph is full width from its first two samples on.
+fn sample_x(bounds: &RECT, index: usize, count: usize) -> f32 {
+    let span = (bounds.right - bounds.left - 1) as f32;
+    bounds.left as f32 + span * index as f32 / count.saturating_sub(1).max(1) as f32
 }
 
 /// Columns for a grid of `count` graphs: the divisor of `count` closest to a square layout
@@ -126,6 +131,19 @@ mod tests {
         // No divisor fits: fall back to a square-ish grid.
         assert_eq!(grid_columns(7), 7);
         assert_eq!(grid_columns(13), 4);
+    }
+
+    #[test]
+    fn a_short_history_is_stretched_across_the_whole_graph() {
+        let bounds = RECT { left: 10, top: 0, right: 111, bottom: 50 };
+        // Two samples already span the width, as in the .NET app.
+        assert_eq!(sample_x(&bounds, 0, 2), 10.0);
+        assert_eq!(sample_x(&bounds, 1, 2), 110.0);
+        assert_eq!(sample_x(&bounds, 1, 3), 60.0);
+        // A full history keeps the same ends: oldest at the left edge, newest at the right.
+        let full = ftm_core::perf::HISTORY_LENGTH;
+        assert_eq!(sample_x(&bounds, 0, full), 10.0);
+        assert_eq!(sample_x(&bounds, full - 1, full), 110.0);
     }
 
     #[test]
