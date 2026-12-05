@@ -4,6 +4,10 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
+- Add upcoming user-visible changes here before tagging a release.
+
+## 0.2.0.0 - 2026-12-05
+
 ### Changed
 - FastTaskMgr Rust is FastTaskMgr rewritten in Rust on plain Win32. It needs no .NET Desktop Runtime: the app is a single executable of under 1 MB.
 - It installs beside the .NET FastTaskMgr as a separate app, `FastTaskMgrRust.exe` in `C:\Program Files\FastTaskMgr Rust`, with its own Start menu entry, settings and updates, and both can run at once. The first run copies the .NET app's settings, except "Always start as admin". Updates come from FastTaskMgr Rust releases (tagged `rust-v…`) only.
