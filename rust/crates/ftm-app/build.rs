@@ -55,11 +55,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "FastTaskMgr"
-            VALUE "FileDescription", "FastTaskMgr"
+            VALUE "FileDescription", "FastTaskMgr Rust"
             VALUE "FileVersion", "{version}"
-            VALUE "InternalName", "FastTaskMgr"
-            VALUE "OriginalFilename", "FastTaskMgr.exe"
-            VALUE "ProductName", "FastTaskMgr"
+            VALUE "InternalName", "FastTaskMgrRust"
+            VALUE "OriginalFilename", "FastTaskMgrRust.exe"
+            VALUE "ProductName", "FastTaskMgr Rust"
             VALUE "ProductVersion", "{version}"
         END
     END

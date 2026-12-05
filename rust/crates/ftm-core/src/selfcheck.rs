@@ -1,4 +1,4 @@
-//! `FastTaskMgr.exe --self-check`: exercises the data layer against the live system and
+//! `FastTaskMgrRust.exe --self-check`: exercises the data layer against the live system and
 //! reports through the exit code (0 = healthy). Used by CI and after packaging.
 
 use std::time::Duration;

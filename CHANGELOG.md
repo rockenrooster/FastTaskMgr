@@ -5,7 +5,8 @@ All notable changes to FastTaskMgr are documented here.
 ## Unreleased
 
 ### Changed
-- FastTaskMgr is rewritten in Rust on plain Win32 and no longer needs the .NET Desktop Runtime. The app is a single executable of under 1 MB.
+- FastTaskMgr Rust is FastTaskMgr rewritten in Rust on plain Win32. It needs no .NET Desktop Runtime: the app is a single executable of under 1 MB.
+- It installs beside the .NET FastTaskMgr as a separate app, `FastTaskMgrRust.exe` in `C:\Program Files\FastTaskMgr Rust`, with its own Start menu entry, settings and updates, and both can run at once. The first run copies the .NET app's settings, except "Always start as admin". Updates come from FastTaskMgr Rust releases (tagged `rust-v…`) only.
 - Starts about four times faster: the first complete window paints about 70 ms after launch instead of about 275 ms (on a 32-thread machine).
 - Uses about a seventh of the memory: about 7 MB private and 24 MB working set instead of 50 MB and 108 MB.
 - The Performance page uses about half the CPU it did. On the Processes page most of the remaining cost is the system's own process snapshot.
@@ -17,7 +18,9 @@ All notable changes to FastTaskMgr are documented here.
 - Ctrl+F jumps to the search box, Esc clears it, and F5 refreshes the current page.
 - Startup apps have a right-click menu.
 ### Fixed
-- Install FastTaskMgr is no longer offered when the latest release is older than the running copy.
+- Install is no longer offered when the newest release is older than the running copy.
+- Uninstalling no longer leaves Task Manager shortcuts pointing at the deleted program: they go back to Windows Task Manager.
+- When another program already opens on Task Manager shortcuts, the setting says which one, instead of "already redirected by another debugger value". A leftover entry for a program that no longer exists is replaced.
 
 ## 0.1.0.46 - 2026-11-23
 

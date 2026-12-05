@@ -16,8 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::w;
 
-use ftm_core::format;
 use ftm_core::settings::{PAGES, UpdateSpeed};
+use ftm_core::{PRODUCT_NAME, format};
 use ftm_core::update::UpdateCheckResult;
 use ftm_core::win::to_wide;
 
@@ -133,6 +133,7 @@ impl SettingsPage {
             combo
         };
         let speeds: Vec<&str> = UpdateSpeed::ALL.iter().map(|speed| speed.name()).collect();
+        let replace_task_manager = format!("Use {PRODUCT_NAME} for Task Manager shortcuts");
         let checks = [
             (ID_ALWAYS_ON_TOP, "Always on top"),
             (ID_MINIMIZE_ON_USE, "Minimize on use"),
@@ -140,14 +141,14 @@ impl SettingsPage {
             (ID_CONFIRM_END, "Confirm before ending process"),
             (ID_CONFIRM_EFFICIENCY, "Confirm before efficiency mode"),
             (ID_ALWAYS_ADMIN, "Always start as admin"),
-            (ID_REPLACE_TASK_MANAGER, "Use FastTaskMgr for Task Manager shortcuts"),
+            (ID_REPLACE_TASK_MANAGER, replace_task_manager.as_str()),
         ];
         let controls = Controls {
             default_page: combo(ID_DEFAULT_PAGE, &PAGES),
             update_speed: combo(ID_UPDATE_SPEED, &speeds),
             theme: combo(ID_THEME, &THEMES),
             checks: checks.iter().map(|(id, text)| (*id, button::create(hwnd, *id, text, ButtonKind::Check))).collect(),
-            install: button::create(hwnd, ID_INSTALL, "Install FastTaskMgr", ButtonKind::Tool),
+            install: button::create(hwnd, ID_INSTALL, &format!("Install {PRODUCT_NAME}"), ButtonKind::Tool),
             check_updates: button::create(hwnd, ID_CHECK_UPDATES, "Check for updates", ButtonKind::Tool),
             download_update: button::create(hwnd, ID_DOWNLOAD_UPDATE, "Download and Install Update", ButtonKind::Tool),
             save: button::create(hwnd, ID_SAVE, "Save", ButtonKind::Tool),
@@ -221,7 +222,7 @@ impl SettingsPage {
         }
 
         if checked(ID_ALWAYS_ADMIN) && !app.is_admin {
-            message_box(self.hwnd.get(), "FastTaskMgr will request administrator rights the next time it starts.", "FastTaskMgr", MB_OK | MB_ICONINFORMATION);
+            message_box(self.hwnd.get(), &format!("{PRODUCT_NAME} will request administrator rights the next time it starts."), PRODUCT_NAME, MB_OK | MB_ICONINFORMATION);
         }
     }
 
@@ -233,8 +234,8 @@ impl SettingsPage {
                 if let Some(controls) = self.controls.get() {
                     button::set_checked(controls.check(ID_REPLACE_TASK_MANAGER), integration::is_task_manager_replaced(&app.exe_path));
                 }
-                let message = if error.is_access_denied() { "Run FastTaskMgr as administrator to change the Task Manager shortcut setting.".to_string() } else { error.message };
-                message_box(self.hwnd.get(), &message, "FastTaskMgr", MB_OK | MB_ICONWARNING);
+                let message = if error.is_access_denied() { format!("Run {PRODUCT_NAME} as administrator to change the Task Manager shortcut setting.") } else { error.message };
+                message_box(self.hwnd.get(), &message, PRODUCT_NAME, MB_OK | MB_ICONWARNING);
                 false
             }
         }
@@ -323,7 +324,7 @@ impl SettingsPage {
             texts.install_state = if installed_here { "Installed".into() } else { "Portable mode".into() };
             texts.install_path = if installed_here { installed_path.clone().unwrap_or_else(|| app.exe_path.clone()) } else { app.exe_path.clone() };
             texts.install_status = if installed_here {
-                "FastTaskMgr is installed.".into()
+                format!("{PRODUCT_NAME} is installed.")
             } else if downloading {
                 format!("Downloading installer {}%", format::fixed(progress, 0))
             } else if checking {

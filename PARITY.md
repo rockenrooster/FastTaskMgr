@@ -61,7 +61,7 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | Service start/stop/restart | Needs elevation | StartService/ControlService | Restart waits for the service to stop before starting. |
 | Open Services console | Done | ShellExecute services.msc | User-triggered. |
 | Go to details for service process | Done | In-app navigation | Context menu jumps to Details when the service has a PID. |
-| Settings page | Done | JSON in LocalAppData | `%LocalAppData%\FastTaskMgr\settings.json`, the same file and format as the previous build. |
+| Settings page | Done | JSON in LocalAppData | `%LocalAppData%\FastTaskMgrRust\settings.json`, in the .NET app's format; the first run copies the .NET app's settings (except "Always start as admin"), then the two are kept apart. |
 | Always on top | Done | HWND_TOPMOST | Stored setting. |
 | Minimize/hide behavior | Done | Window state + notification area icon | Hide-on-minimize with tray icon restore and exit; the icon comes back after Explorer restarts. |
 | Theme light/dark/system | Done | App colors + uxtheme dark mode + DWM dark title bar | Follows the system setting live in System mode. |

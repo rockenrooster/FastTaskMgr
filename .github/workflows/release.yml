@@ -1,13 +1,16 @@
-name: Release
+name: Release FastTaskMgr Rust
 
+# FastTaskMgr Rust is released from the rust branch with rust-v<version> tags. The .NET
+# FastTaskMgr is released from master with v<version> tags by master's own workflow, and it
+# updates from the repository's latest release, so these releases are never marked latest.
 on:
   push:
     tags:
-      - "v*"
+      - "rust-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release, for example v0.1.0.2"
+        description: "Existing tag to release, for example rust-v0.2.0.0"
         required: true
         type: string
 
@@ -40,11 +43,11 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          if ($tag -notmatch '^v\d+\.\d+\.\d+\.\d+$') {
-            throw "Tag must look like v0.1.0.2"
+          if ($tag -notmatch '^rust-v(\d+\.\d+\.\d+\.\d+)$') {
+            throw "Tag must look like rust-v0.2.0.0"
           }
           "TAG=$tag" >> $env:GITHUB_ENV
-          "VERSION=$($tag.Substring(1))" >> $env:GITHUB_ENV
+          "VERSION=$($matches[1])" >> $env:GITHUB_ENV
 
       - name: Build artifact
         shell: pwsh
@@ -59,6 +62,14 @@ jobs:
         run: |
           $repo = $env:GITHUB_REPOSITORY
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $assets = @(
+            "artifacts\FastTaskMgrRust.exe",
+            "artifacts\FastTaskMgrRust.exe.sha256",
+            "artifacts\FastTaskMgrRust-Setup.exe",
+            "artifacts\FastTaskMgrRust-Setup.exe.sha256",
+            "artifacts\FastTaskMgrRust-Setup.exe.manifest.json",
+            "artifacts\FastTaskMgrRust-Setup.exe.manifest.sig"
+          )
 
           $notes = $null
           if (Test-Path CHANGELOG.md) {
@@ -81,11 +92,12 @@ jobs:
             gh api "repos/$repo/releases/generate-notes" -f tag_name=$env:TAG -q .body | Set-Content $notesPath -Encoding utf8NoBOM
           }
 
+          # --latest=false: the repository's latest release stays the .NET app's.
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release edit $env:TAG --notes-file $notesPath
-            gh release upload $env:TAG artifacts\FastTaskMgr.exe artifacts\FastTaskMgr.exe.sha256 artifacts\FastTaskMgr-Setup.exe artifacts\FastTaskMgr-Setup.exe.sha256 artifacts\FastTaskMgr-Setup.exe.manifest.json artifacts\FastTaskMgr-Setup.exe.manifest.sig --clobber
+            gh release edit $env:TAG --notes-file $notesPath --latest=false
+            gh release upload $env:TAG @assets --clobber
           }
           else {
-            gh release create $env:TAG artifacts\FastTaskMgr.exe artifacts\FastTaskMgr.exe.sha256 artifacts\FastTaskMgr-Setup.exe artifacts\FastTaskMgr-Setup.exe.sha256 artifacts\FastTaskMgr-Setup.exe.manifest.json artifacts\FastTaskMgr-Setup.exe.manifest.sig --verify-tag --title $env:TAG --notes-file $notesPath
+            gh release create $env:TAG @assets --verify-tag --title "FastTaskMgr Rust $env:VERSION" --notes-file $notesPath --latest=false
           }

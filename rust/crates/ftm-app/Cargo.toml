@@ -3,11 +3,12 @@ name = "ftm-app"
 version = "0.0.0"
 edition.workspace = true
 publish.workspace = true
-description = "FastTaskMgr: the Win32 user interface."
+description = "FastTaskMgr Rust: the Win32 user interface."
 build = "build.rs"
 
+# FastTaskMgrRust.exe: it installs beside the .NET app's FastTaskMgr.exe.
 [[bin]]
-name = "FastTaskMgr"
+name = "FastTaskMgrRust"
 path = "src/main.rs"
 
 [dependencies]

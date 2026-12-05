@@ -1,10 +1,17 @@
 //! Signed updates from GitHub Releases.
 //!
+//! This app has its own release channel: releases tagged `rust-v0.2.0.0`, built from the rust
+//! branch. The .NET FastTaskMgr, installed beside it, follows the repository's latest release
+//! (`v0.1.0.46`, built from master); releases of this channel are never marked latest, and
+//! its releases are never offered here.
+//!
 //! The trust boundary is the signed manifest, not the release host: a release offers an
 //! installer, a small JSON manifest (version, URL, size, SHA-256) and a signature over the
 //! exact manifest bytes. Nothing is enabled unless the signature verifies against the key
 //! compiled into the app and the manifest agrees with the release, and the installer's size
-//! and hash are checked while downloading and again before it runs.
+//! and hash are checked while downloading and again before it runs. Both apps' manifests are
+//! signed with the same key, so the manifest's tag and asset name keep one channel's signed
+//! manifest from being accepted as the other's.
 
 pub mod crypto;
 pub mod http;
@@ -19,13 +26,17 @@ use serde::Deserialize;
 
 use crate::settings::data_dir;
 use crate::win::shell::shell_execute;
-use crate::{Error, Result};
+use crate::{Error, PRODUCT_ID, PRODUCT_NAME, Result};
 
 const REPOSITORY_OWNER: &str = "rockenrooster";
 const REPOSITORY_NAME: &str = "FastTaskMgr";
-const SETUP_ASSET_NAME: &str = "FastTaskMgr-Setup.exe";
-const MANIFEST_ASSET_NAME: &str = "FastTaskMgr-Setup.exe.manifest.json";
-const MANIFEST_SIGNATURE_ASSET_NAME: &str = "FastTaskMgr-Setup.exe.manifest.sig";
+const RELEASE_TAG_PREFIX: &str = "rust-v";
+/// Tags tried, newest first, when the newest has no published release yet (CI is still
+/// building it, or it is a draft or prerelease).
+const RELEASE_LOOKUPS: usize = 3;
+const SETUP_ASSET_NAME: &str = "FastTaskMgrRust-Setup.exe";
+const MANIFEST_ASSET_NAME: &str = "FastTaskMgrRust-Setup.exe.manifest.json";
+const MANIFEST_SIGNATURE_ASSET_NAME: &str = "FastTaskMgrRust-Setup.exe.manifest.sig";
 const INSTALLER_ARGUMENTS: &str = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS";
 const SMALL_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -112,7 +123,7 @@ impl UpdateCheckResult {
     }
 
     fn not_found(current_version: Version) -> Self {
-        Self::without_release(current_version, "No release", "No GitHub release was found.".into())
+        Self::without_release(current_version, "No release", format!("No {PRODUCT_NAME} release was found."))
     }
 
     fn error(current_version: Version, message: String) -> Self {
@@ -142,11 +153,21 @@ struct UpdateManifest {
 }
 
 #[derive(Debug, Deserialize)]
+struct GitRef {
+    #[serde(rename = "ref", default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GitHubRelease {
     #[serde(default)]
     tag_name: Option<String>,
     #[serde(default)]
     html_url: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Option<Vec<GitHubAsset>>,
 }
@@ -173,33 +194,68 @@ impl Fetch for http::Client {
     }
 }
 
-pub fn latest_release_api() -> String {
-    format!("https://api.github.com/repos/{REPOSITORY_OWNER}/{REPOSITORY_NAME}/releases/latest")
+/// The tags of this app's releases: names and commit ids only, a few hundred bytes, where the
+/// release list would carry every release's notes and assets.
+pub fn release_tags_api() -> String {
+    format!("https://api.github.com/repos/{REPOSITORY_OWNER}/{REPOSITORY_NAME}/git/matching-refs/tags/{RELEASE_TAG_PREFIX}")
 }
 
-/// Looks up the latest release and decides what, if anything, may be installed.
+pub fn release_api(tag: &str) -> String {
+    format!("https://api.github.com/repos/{REPOSITORY_OWNER}/{REPOSITORY_NAME}/releases/tags/{tag}")
+}
+
+/// The version a release tag of this app names: 0.2.0.0 for `rust-v0.2.0.0`. The .NET app's
+/// tags (`v0.1.0.46`) name none.
+pub fn tag_version(tag: &str) -> Option<Version> {
+    tag.strip_prefix(RELEASE_TAG_PREFIX).filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit())).and_then(Version::parse)
+}
+
+/// Finds this app's newest published release and decides what, if anything, may be installed.
 pub fn check_release(fetch: &dyn Fetch, current: Version, public_key_pem: &str) -> UpdateCheckResult {
     let fail = |message: String| UpdateCheckResult::error(current, format!("Update check failed: {message}"));
-    let (status, body) = match fetch.get(&latest_release_api()) {
-        Ok(response) => response,
-        Err(error) => return fail(error.message),
+    // The body of a successful response; None for 404.
+    let get = |url: &str| match fetch.get(url) {
+        Ok((404, _)) => Ok(None),
+        Ok((status, body)) if (200..300).contains(&status) => Ok(Some(body)),
+        Ok((status, _)) => Err(format!("the release server answered with status {status}.")),
+        Err(error) => Err(error.message),
     };
-    if status == 404 {
-        return UpdateCheckResult::not_found(current);
-    }
-    if !(200..300).contains(&status) {
-        return fail(format!("the release server answered with status {status}."));
-    }
 
-    let release: GitHubRelease = match serde_json::from_slice(&body) {
-        Ok(release) => release,
-        Err(error) => return fail(error.to_string()),
+    let refs: Vec<GitRef> = match get(&release_tags_api()) {
+        Ok(Some(body)) => match serde_json::from_slice(&body) {
+            Ok(refs) => refs,
+            Err(error) => return fail(error.to_string()),
+        },
+        Ok(None) => return UpdateCheckResult::not_found(current),
+        Err(message) => return fail(message),
     };
-    let Some(version_text) = release.tag_name.as_deref().map(str::trim).filter(|tag| !tag.is_empty()).map(str::to_string) else {
-        return UpdateCheckResult::error(current, "GitHub returned an empty release response.".into());
-    };
-    let Some(latest) = Version::parse(&version_text) else {
-        return UpdateCheckResult::error(current, format!("Latest release tag {version_text} is not a version."));
+    let mut tags: Vec<(Version, &str)> = refs
+        .iter()
+        .filter_map(|git_ref| {
+            let tag = git_ref.name.strip_prefix("refs/tags/")?;
+            Some((tag_version(tag)?, tag))
+        })
+        .collect();
+    tags.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+
+    let mut found = None;
+    for (version, tag) in tags.into_iter().take(RELEASE_LOOKUPS) {
+        let release: GitHubRelease = match get(&release_api(tag)) {
+            Ok(Some(body)) => match serde_json::from_slice(&body) {
+                Ok(release) => release,
+                Err(error) => return fail(error.to_string()),
+            },
+            // Tagged but not published yet.
+            Ok(None) => continue,
+            Err(message) => return fail(message),
+        };
+        if !release.draft && !release.prerelease && release.tag_name.as_deref() == Some(tag) {
+            found = Some((version, tag.to_string(), release));
+            break;
+        }
+    }
+    let Some((latest, tag, release)) = found else {
+        return UpdateCheckResult::not_found(current);
     };
 
     let assets = release.assets.unwrap_or_default();
@@ -210,7 +266,7 @@ pub fn check_release(fetch: &dyn Fetch, current: Version, public_key_pem: &str) 
     let mut result = UpdateCheckResult {
         current_version: current,
         latest_version: Some(latest),
-        latest_version_text: version_text.clone(),
+        latest_version_text: format!("v{latest}"),
         is_update_available,
         can_download: false,
         can_install: false,
@@ -219,12 +275,12 @@ pub fn check_release(fetch: &dyn Fetch, current: Version, public_key_pem: &str) 
         download_url: None,
         asset_size_bytes: setup.map_or(0, |asset| asset.size),
         asset_sha256: None,
-        message: "FastTaskMgr is up to date.".into(),
+        message: format!("{PRODUCT_NAME} is up to date."),
     };
 
     match (setup, manifest_asset, signature_asset) {
         (Some(setup), Some(manifest_asset), Some(signature_asset)) => {
-            match trusted_manifest(fetch, manifest_asset, signature_asset, &version_text, latest, setup, public_key_pem) {
+            match trusted_manifest(fetch, manifest_asset, signature_asset, &tag, latest, setup, public_key_pem) {
                 Ok(manifest) => {
                     result.asset_sha256 = Some(manifest.sha256.trim().to_lowercase());
                     result.download_url = Some(manifest.download_url);
@@ -410,7 +466,7 @@ impl UpdateService {
     }
 
     fn user_agent(&self) -> String {
-        format!("FastTaskMgr/{}", self.current_version)
+        format!("{PRODUCT_ID}/{}", self.current_version)
     }
 
     fn notify(&self) {
@@ -596,19 +652,53 @@ fn validate_downloaded_file(path: &Path, result: &UpdateCheckResult) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::HashMap;
 
-    const SETUP_URL: &str = "https://github.com/rockenrooster/FastTaskMgr/releases/download/v9.9.9.9/FastTaskMgr-Setup.exe";
+    const SETUP_URL: &str = "https://github.com/rockenrooster/FastTaskMgr/releases/download/rust-v9.9.9.9/FastTaskMgrRust-Setup.exe";
     const MANIFEST_URL: &str = "https://example.invalid/manifest.json";
     const SIGNATURE_URL: &str = "https://example.invalid/manifest.sig";
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    struct FakeServer(HashMap<String, (u32, Vec<u8>)>);
+    type Response = (String, (u32, Vec<u8>));
+
+    #[derive(Default)]
+    struct FakeServer {
+        responses: HashMap<String, (u32, Vec<u8>)>,
+        requests: RefCell<Vec<String>>,
+    }
+
+    impl FakeServer {
+        fn new(responses: impl IntoIterator<Item = Response>) -> Self {
+            Self { responses: responses.into_iter().collect(), requests: RefCell::default() }
+        }
+    }
 
     impl Fetch for FakeServer {
         fn get(&self, url: &str) -> Result<(u32, Vec<u8>)> {
-            self.0.get(url).cloned().ok_or_else(|| Error::msg("offline"))
+            self.requests.borrow_mut().push(url.to_string());
+            self.responses.get(url).cloned().ok_or_else(|| Error::msg("offline"))
         }
+    }
+
+    /// What GitHub answers for `git/matching-refs/tags/rust-v`.
+    fn tags_json(tags: &[&str]) -> String {
+        let refs: Vec<String> = tags
+            .iter()
+            .map(|tag| {
+                format!(
+                    r#"{{"ref":"refs/tags/{tag}","node_id":"REF_x","url":"https://api.github.com/repos/o/r/git/refs/tags/{tag}","object":{{"sha":"0123","type":"commit","url":"https://api.github.com/x"}}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", refs.join(","))
+    }
+
+    fn release_json(tag: &str, prerelease: bool, assets: &[String]) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/x/y/releases/tag/{tag}","draft":false,"prerelease":{prerelease},"assets":[{}],"extra":true}}"#,
+            assets.join(",")
+        )
     }
 
     struct Release {
@@ -622,12 +712,19 @@ mod tests {
 
     impl Release {
         fn new() -> Self {
-            Self { key: crypto::TestKey::generate(2048).expect("key"), tag: "v9.9.9.9", manifest: Self::manifest_json("9.9.9.9", "v9.9.9.9", SETUP_URL, SHA, 1000), setup_size: 1000, include_signature: true, signature_over: None }
+            Self {
+                key: crypto::TestKey::generate(2048).expect("key"),
+                tag: "rust-v9.9.9.9",
+                manifest: Self::manifest_json("9.9.9.9", "rust-v9.9.9.9", SETUP_URL, SHA, 1000),
+                setup_size: 1000,
+                include_signature: true,
+                signature_over: None,
+            }
         }
 
         fn manifest_json(version: &str, tag: &str, url: &str, sha: &str, size: i64) -> String {
             format!(
-                r#"{{"schemaVersion":1,"version":"{version}","tag":"{tag}","assetName":"FastTaskMgr-Setup.exe","downloadUrl":"{url}","sha256":"{sha}","sizeBytes":{size},"createdUtc":"2026-06-29T00:00:00.0000000Z"}}"#
+                r#"{{"schemaVersion":1,"version":"{version}","tag":"{tag}","assetName":"FastTaskMgrRust-Setup.exe","downloadUrl":"{url}","sha256":"{sha}","sizeBytes":{size},"createdUtc":"2026-06-29T00:00:00.0000000Z"}}"#
             )
         }
 
@@ -635,24 +732,69 @@ mod tests {
             crypto::encode_public_key_pem(&self.key.public_key().expect("public key"))
         }
 
-        fn server(&self) -> FakeServer {
-            let mut assets = vec![format!(r#"{{"name":"FastTaskMgr-Setup.exe","browser_download_url":"{SETUP_URL}","size":{}}}"#, self.setup_size)];
-            assets.push(format!(r#"{{"name":"FastTaskMgr-Setup.exe.manifest.json","browser_download_url":"{MANIFEST_URL}","size":300}}"#));
+        fn responses(&self) -> Vec<Response> {
+            let mut assets = vec![format!(r#"{{"name":"FastTaskMgrRust-Setup.exe","browser_download_url":"{SETUP_URL}","size":{}}}"#, self.setup_size)];
+            assets.push(format!(r#"{{"name":"FastTaskMgrRust-Setup.exe.manifest.json","browser_download_url":"{MANIFEST_URL}","size":300}}"#));
             if self.include_signature {
-                assets.push(format!(r#"{{"name":"FastTaskMgr-Setup.exe.manifest.sig","browser_download_url":"{SIGNATURE_URL}","size":256}}"#));
+                assets.push(format!(r#"{{"name":"FastTaskMgrRust-Setup.exe.manifest.sig","browser_download_url":"{SIGNATURE_URL}","size":256}}"#));
             }
-            let release = format!(r#"{{"tag_name":"{}","html_url":"https://github.com/x/y/releases/tag/t","assets":[{}],"extra":true}}"#, self.tag, assets.join(","));
             let signed = self.signature_over.clone().unwrap_or_else(|| self.manifest.clone().into_bytes());
-            FakeServer(HashMap::from([
-                (latest_release_api(), (200, release.into_bytes())),
+            vec![
+                (release_tags_api(), (200, tags_json(&[self.tag]).into_bytes())),
+                (release_api(self.tag), (200, release_json(self.tag, false, &assets).into_bytes())),
                 (MANIFEST_URL.to_string(), (200, self.manifest.clone().into_bytes())),
                 (SIGNATURE_URL.to_string(), (200, self.key.sign(&signed).expect("signature"))),
-            ]))
+            ]
+        }
+
+        fn server(&self) -> FakeServer {
+            FakeServer::new(self.responses())
         }
 
         fn check(&self, current: &str) -> UpdateCheckResult {
             check_release(&self.server(), Version::parse(current).expect("version"), &self.pem())
         }
+    }
+
+    #[test]
+    fn release_tags_name_versions_of_this_channel_only() {
+        assert_eq!(tag_version("rust-v0.2.0.0"), Some(Version([0, 2, 0, 0])));
+        assert_eq!(tag_version("rust-v0.10.1"), Some(Version([0, 10, 1, 0])));
+        assert_eq!(tag_version("v0.1.0.46"), None);
+        assert_eq!(tag_version("rust-vv0.2.0.0"), None);
+        assert_eq!(tag_version("rust-v0.2.0.0-beta"), None);
+        assert_eq!(tag_version("rust-vnext"), None);
+        assert_eq!(tag_version("rust-0.2.0.0"), None);
+    }
+
+    #[test]
+    fn the_newest_published_release_of_this_channel_is_used() {
+        let release = Release::new();
+        let mut responses = release.responses();
+        // 11 is tagged but not published yet, 10 is a prerelease, 1.0 is older, "next" is no version.
+        responses[0] = (release_tags_api(), (200, tags_json(&["rust-v1.0.0.0", "rust-v10.0.0.0", "rust-v9.9.9.9", "rust-vnext", "rust-v11.0.0.0"]).into_bytes()));
+        responses.push((release_api("rust-v11.0.0.0"), (404, b"{}".to_vec())));
+        responses.push((release_api("rust-v10.0.0.0"), (200, release_json("rust-v10.0.0.0", true, &[]).into_bytes())));
+        let server = FakeServer::new(responses);
+
+        let result = check_release(&server, Version([0, 2, 0, 0]), &release.pem());
+        assert!(result.can_download, "{}", result.message);
+        assert_eq!(result.latest_version, Some(Version([9, 9, 9, 9])));
+        assert_eq!(result.latest_version_text, "v9.9.9.9");
+        let requests = server.requests.borrow();
+        assert_eq!(requests[..4].to_vec(), vec![release_tags_api(), release_api("rust-v11.0.0.0"), release_api("rust-v10.0.0.0"), release_api("rust-v9.9.9.9")]);
+    }
+
+    #[test]
+    fn only_the_newest_few_tags_are_looked_up() {
+        let tags = ["rust-v5.0.0.0", "rust-v4.0.0.0", "rust-v3.0.0.0", "rust-v2.0.0.0"];
+        let mut responses = vec![(release_tags_api(), (200, tags_json(&tags).into_bytes()))];
+        responses.extend(tags.iter().map(|tag| (release_api(tag), (404, Vec::new()))));
+        let server = FakeServer::new(responses);
+
+        let result = check_release(&server, Version([0, 2, 0, 0]), PUBLIC_KEY_PEM);
+        assert_eq!(result.message, "No FastTaskMgr Rust release was found.");
+        assert_eq!(server.requests.borrow().len(), 1 + RELEASE_LOOKUPS);
     }
 
     #[test]
@@ -685,11 +827,11 @@ mod tests {
     fn the_current_release_is_installable_but_not_an_update() {
         let result = Release::new().check("9.9.9.9");
         assert!(!result.is_update_available && !result.can_download && result.can_install);
-        assert_eq!(result.message, "FastTaskMgr is up to date.");
+        assert_eq!(result.message, "FastTaskMgr Rust is up to date.");
         // A build newer than the latest release is never offered a downgrade.
         let newer = Release::new().check("10.0");
         assert!(!newer.is_update_available && !newer.can_download && !newer.can_install);
-        assert_eq!(newer.message, "FastTaskMgr is up to date.");
+        assert_eq!(newer.message, "FastTaskMgr Rust is up to date.");
     }
 
     #[test]
@@ -713,23 +855,31 @@ mod tests {
         rejected(release, "manifest signature is invalid");
 
         let mut release = Release::new();
-        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.8", SETUP_URL, SHA, 1000);
+        release.manifest = Release::manifest_json("9.9.9.9", "rust-v9.9.9.8", SETUP_URL, SHA, 1000);
         rejected(release, "manifest tag does not match release tag");
 
+        // The .NET app's manifests are signed with the same key; they never pass as this app's.
         let mut release = Release::new();
-        release.manifest = Release::manifest_json("9.9.9.8", "v9.9.9.9", SETUP_URL, SHA, 1000);
+        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.9", SETUP_URL, SHA, 1000);
+        rejected(release, "manifest tag does not match release tag");
+        let mut release = Release::new();
+        release.manifest = release.manifest.replace(r#""assetName":"FastTaskMgrRust-Setup.exe""#, r#""assetName":"FastTaskMgr-Setup.exe""#);
+        rejected(release, "manifest asset name is invalid");
+
+        let mut release = Release::new();
+        release.manifest = Release::manifest_json("9.9.9.8", "rust-v9.9.9.9", SETUP_URL, SHA, 1000);
         rejected(release, "manifest version does not match release version");
 
         let mut release = Release::new();
-        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.9", SETUP_URL, SHA, 999);
+        release.manifest = Release::manifest_json("9.9.9.9", "rust-v9.9.9.9", SETUP_URL, SHA, 999);
         rejected(release, "manifest size does not match release asset");
 
         let mut release = Release::new();
-        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.9", SETUP_URL, "abc", 1000);
+        release.manifest = Release::manifest_json("9.9.9.9", "rust-v9.9.9.9", SETUP_URL, "abc", 1000);
         rejected(release, "manifest SHA-256 is invalid");
 
         let mut release = Release::new();
-        release.manifest = Release::manifest_json("9.9.9.9", "v9.9.9.9", "https://evil.example/FastTaskMgr-Setup.exe", SHA, 1000);
+        release.manifest = Release::manifest_json("9.9.9.9", "rust-v9.9.9.9", "https://evil.example/FastTaskMgrRust-Setup.exe", SHA, 1000);
         rejected(release, "manifest download URL is invalid");
 
         let mut release = Release::new();
@@ -751,33 +901,41 @@ mod tests {
     fn server_problems_become_readable_results() {
         let current = Version([0, 2, 0, 0]);
         let pem = PUBLIC_KEY_PEM;
-        let offline = check_release(&FakeServer(HashMap::new()), current, pem);
+        let offline = check_release(&FakeServer::default(), current, pem);
         assert_eq!(offline.message, "Update check failed: offline");
         assert_eq!(offline.latest_version_text, "Unknown");
 
-        let with = |status: u32, body: &str| check_release(&FakeServer(HashMap::from([(latest_release_api(), (status, body.as_bytes().to_vec()))])), current, pem);
-        assert_eq!(with(404, "{}").message, "No GitHub release was found.");
-        assert!(with(403, "{}").message.contains("status 403"));
-        assert_eq!(with(200, "{}").message, "GitHub returned an empty release response.");
-        assert_eq!(with(200, r#"{"tag_name":"nightly"}"#).message, "Latest release tag nightly is not a version.");
-        assert!(with(200, "not json").message.starts_with("Update check failed:"));
+        let with_tags = |status: u32, body: &str| check_release(&FakeServer::new([(release_tags_api(), (status, body.as_bytes().to_vec()))]), current, pem);
+        assert_eq!(with_tags(404, "{}").message, "No FastTaskMgr Rust release was found.");
+        assert!(with_tags(403, "{}").message.contains("status 403"));
+        assert!(with_tags(200, "not json").message.starts_with("Update check failed:"));
+        assert_eq!(with_tags(200, "[]").message, "No FastTaskMgr Rust release was found.");
+        assert_eq!(with_tags(200, &tags_json(&["v9.0.0.0", "rust-vnext"])).message, "No FastTaskMgr Rust release was found.");
+
+        let with_release = |status: u32, body: &str| {
+            let tags = (release_tags_api(), (200, tags_json(&["rust-v9.0.0.0"]).into_bytes()));
+            check_release(&FakeServer::new([tags, (release_api("rust-v9.0.0.0"), (status, body.as_bytes().to_vec()))]), current, pem)
+        };
+        assert!(with_release(500, "{}").message.contains("status 500"));
+        assert!(with_release(200, "not json").message.starts_with("Update check failed:"));
         // A newer release with no assets at all.
-        let bare = with(200, r#"{"tag_name":"v9.0.0.0","assets":[]}"#);
+        let bare = with_release(200, &release_json("rust-v9.0.0.0", false, &[]));
         assert!(bare.is_update_available && !bare.can_download);
         assert_eq!(bare.message, "Update found, but signed update assets are missing.");
     }
 
     #[test]
     fn download_urls_must_be_this_projects_release_assets() {
-        assert!(is_expected_download_url(SETUP_URL, "v9.9.9.9"));
-        assert!(is_expected_download_url(&SETUP_URL.replace("https://github.com", "HTTPS://GitHub.com"), "v9.9.9.9"));
-        assert!(!is_expected_download_url(&SETUP_URL.replace("https", "http"), "v9.9.9.9"));
-        assert!(!is_expected_download_url(SETUP_URL, "v9.9.9.8"));
-        assert!(!is_expected_download_url(&SETUP_URL.replace("github.com", "github.com.evil.example"), "v9.9.9.9"));
-        assert!(!is_expected_download_url(&SETUP_URL.replace("rockenrooster", "someone"), "v9.9.9.9"));
-        assert!(!is_expected_download_url(&format!("{SETUP_URL}?x=1"), "v9.9.9.9"));
-        assert!(!is_expected_download_url("https://github.com", "v9.9.9.9"));
-        assert!(!is_expected_download_url("", "v9.9.9.9"));
+        assert!(is_expected_download_url(SETUP_URL, "rust-v9.9.9.9"));
+        assert!(is_expected_download_url(&SETUP_URL.replace("https://github.com", "HTTPS://GitHub.com"), "rust-v9.9.9.9"));
+        assert!(!is_expected_download_url(&SETUP_URL.replace("https", "http"), "rust-v9.9.9.9"));
+        assert!(!is_expected_download_url(SETUP_URL, "rust-v9.9.9.8"));
+        assert!(!is_expected_download_url("https://github.com/rockenrooster/FastTaskMgr/releases/download/v9.9.9.9/FastTaskMgr-Setup.exe", "v9.9.9.9"));
+        assert!(!is_expected_download_url(&SETUP_URL.replace("github.com", "github.com.evil.example"), "rust-v9.9.9.9"));
+        assert!(!is_expected_download_url(&SETUP_URL.replace("rockenrooster", "someone"), "rust-v9.9.9.9"));
+        assert!(!is_expected_download_url(&format!("{SETUP_URL}?x=1"), "rust-v9.9.9.9"));
+        assert!(!is_expected_download_url("https://github.com", "rust-v9.9.9.9"));
+        assert!(!is_expected_download_url("", "rust-v9.9.9.9"));
     }
 
     #[test]

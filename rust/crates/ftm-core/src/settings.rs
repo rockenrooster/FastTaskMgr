@@ -1,7 +1,8 @@
-//! User settings, stored as JSON in `%LocalAppData%\FastTaskMgr\settings.json`.
+//! User settings, stored as JSON in `%LocalAppData%\FastTaskMgrRust\settings.json`.
 //!
-//! The file format is the one the .NET builds wrote (PascalCase names, the update speed as a
-//! number), so an existing install keeps its settings across the switch to this build.
+//! The file format is the one the .NET app writes (PascalCase names, the update speed as a
+//! number). The two apps keep separate files; on its first run this one starts from a copy of
+//! the .NET app's settings.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,7 +13,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::win::shell::{KnownFolder, known_folder};
-use crate::{Result, errlog};
+use crate::{PRODUCT_ID, Result, errlog};
 
 pub const UNSET_POSITION: i32 = -1;
 pub const PAGES: [&str; 7] = ["Processes", "Performance", "Startup apps", "Users", "Details", "Services", "Settings"];
@@ -154,7 +155,8 @@ fn null_as_default_page<'de, D: Deserializer<'de>>(deserializer: D) -> std::resu
 }
 
 impl Settings {
-    /// Loads the settings file. A missing or unreadable file yields the defaults.
+    /// Loads the settings file. A missing or unreadable file yields the defaults; on the first
+    /// run, the .NET app's settings.
     pub fn load() -> Settings {
         let path = file_path();
         match fs::read_to_string(&path) {
@@ -162,12 +164,32 @@ impl Settings {
                 errlog::write("Settings load", &error);
                 Settings::default()
             }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::import_from_dotnet().unwrap_or_default(),
             Err(error) => {
                 errlog::write("Settings load", &error.to_string());
                 Settings::default()
             }
         }
+    }
+
+    /// First run: start out like the .NET app (theme, window, sorting, hidden tiles), then keep
+    /// separate settings. "Always start as admin" is not carried over: elevating is asked for
+    /// in each app. Development instances start from defaults.
+    fn import_from_dotnet() -> Option<Settings> {
+        if dev_instance().is_some() {
+            return None;
+        }
+        let text = fs::read_to_string(local_app_data().join("FastTaskMgr").join("settings.json")).ok()?;
+        let settings = Self::imported(&text)?;
+        // Saved right away, so the import happens once even if nothing is changed.
+        settings.try_save();
+        Some(settings)
+    }
+
+    fn imported(dotnet_text: &str) -> Option<Settings> {
+        let mut settings = Self::parse(dotnet_text).ok()?;
+        settings.always_start_as_admin = false;
+        Some(settings)
     }
 
     pub fn parse(text: &str) -> std::result::Result<Settings, String> {
@@ -235,17 +257,22 @@ pub fn dev_instance() -> Option<&'static str> {
         .as_deref()
 }
 
-/// `%LocalAppData%\FastTaskMgr` (settings, error log, downloaded updates).
-pub fn data_dir() -> PathBuf {
+fn local_app_data() -> PathBuf {
     // The environment variable avoids loading the shell during startup.
-    let base = std::env::var_os("LOCALAPPDATA")
+    std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| known_folder(KnownFolder::LocalAppData).map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// `%LocalAppData%\FastTaskMgrRust` (settings, error log, downloaded updates). The .NET app
+/// uses `%LocalAppData%\FastTaskMgr`.
+pub fn data_dir() -> PathBuf {
+    let base = local_app_data();
     match dev_instance() {
-        Some(name) => base.join(format!("FastTaskMgr.{name}")),
-        None => base.join("FastTaskMgr"),
+        Some(name) => base.join(format!("{PRODUCT_ID}.{name}")),
+        None => base.join(PRODUCT_ID),
     }
 }
 
@@ -299,6 +326,25 @@ mod tests {
         assert_eq!((settings.window_left, settings.window_top), (2795, 52));
         assert_eq!(settings.table_sorts["Processes"], TableSort { column: "Disk".into(), descending: true });
         assert_eq!(settings.hidden_performance_items, ["net:{7534E1D5-E075-4891-ABAA-CC0828C7D2D0}"]);
+    }
+
+    #[test]
+    fn a_first_run_starts_from_the_dotnet_settings_except_elevation() {
+        let settings = Settings::imported(DOTNET_FILE).expect("import");
+        assert!(!settings.always_start_as_admin);
+        assert_eq!(settings.theme, "Light");
+        assert_eq!((settings.window_width, settings.window_height), (920, 816));
+        assert_eq!(settings.table_sorts["Processes"], TableSort { column: "Disk".into(), descending: true });
+        assert_eq!(settings.hidden_performance_items.len(), 1);
+        assert!(Settings::imported("{ \"Theme\": ").is_none());
+    }
+
+    #[test]
+    fn the_two_apps_keep_separate_settings_folders() {
+        let folder = data_dir();
+        let name = folder.file_name().and_then(|name| name.to_str()).expect("folder name");
+        assert!(name.starts_with("FastTaskMgrRust"), "{name}");
+        assert_eq!(folder.parent(), Some(local_app_data().as_path()));
     }
 
     #[test]

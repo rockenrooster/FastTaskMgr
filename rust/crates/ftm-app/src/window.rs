@@ -157,8 +157,12 @@ impl MainWindow {
         }
         dev::first_frame();
         self.update_timer();
-        // A quiet check for updates once the window is up.
-        unsafe { SetTimer(self.hwnd(), TIMER_UPDATE_CHECK, 1500, None) };
+        // A quiet check for updates once the window is up. Not in a development instance: it is
+        // never updated, and each check spends GitHub's hourly allowance of requests, which is
+        // shared with the installed copies on this machine.
+        if ftm_core::settings::dev_instance().is_none() {
+            unsafe { SetTimer(self.hwnd(), TIMER_UPDATE_CHECK, 1500, None) };
+        }
     }
 
     fn page(&self, kind: PageKind) -> Rc<dyn Page> {
@@ -504,7 +508,7 @@ impl MainWindow {
             let padding = metrics.px(8) + metrics.px(3);
             surface.draw_text(
                 &rect(padding, padding, padding + metrics.px(156), padding + metrics.px(42)),
-                "FastTaskMgr",
+                ftm_core::PRODUCT_NAME,
                 metrics.bold,
                 theme.fore,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,

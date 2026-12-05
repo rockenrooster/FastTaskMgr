@@ -18,6 +18,14 @@ pub mod xml;
 
 use std::fmt;
 
+/// The app's name where people see it: window title, tray, installer, Start menu. This app
+/// installs and runs beside the .NET FastTaskMgr, so the two must never share a name.
+pub const PRODUCT_NAME: &str = "FastTaskMgr Rust";
+
+/// The same name without spaces, for the executable, the settings folder, the single-instance
+/// mutex and other identifiers.
+pub const PRODUCT_ID: &str = "FastTaskMgrRust";
+
 /// An operation failure carrying the text shown to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {

@@ -7,8 +7,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# The version lives in rust/VERSION for the Rust build, and in the C# project file for the
-# .NET build (branches without the rust folder). This script handles both.
+# The version lives in rust/VERSION for FastTaskMgr Rust, and in the C# project file for the
+# .NET FastTaskMgr (branches without the rust folder). This script handles both. The two apps
+# are separate release channels: FastTaskMgr Rust is tagged rust-v<version> (from the rust
+# branch) and never becomes the repository's latest release, which the .NET app's v<version>
+# releases (from master) stay.
 $rustVersionPath = Join-Path $PSScriptRoot "rust\VERSION"
 $csprojPath = Join-Path $PSScriptRoot "src\FastTaskMgr\FastTaskMgr.csproj"
 $useRust = Test-Path $rustVersionPath
@@ -123,7 +126,8 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = Get-DefaultReleaseVersion
 }
 
-$tag = "v$Version"
+$tag = if ($useRust) { "rust-v$Version" } else { "v$Version" }
+$setupName = if ($useRust) { "FastTaskMgrRust-Setup.exe" } else { "FastTaskMgr-Setup.exe" }
 Write-Host "Releasing $tag" -ForegroundColor Cyan
 
 $branch = (git branch --show-current).Trim()
@@ -177,4 +181,4 @@ RunGit push -u origin $branch
 RunGit tag $tag
 RunGit push origin $tag
 
-Write-Host "Pushed $branch and $tag. GitHub Actions will build and upload FastTaskMgr-Setup.exe." -ForegroundColor Green
+Write-Host "Pushed $branch and $tag. GitHub Actions will build and upload $setupName." -ForegroundColor Green

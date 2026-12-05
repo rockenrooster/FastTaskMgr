@@ -1,6 +1,6 @@
-# FastTaskMgr (Rust)
+# FastTaskMgr Rust
 
-The app, as a Cargo workspace:
+The app, as a Cargo workspace. It installs and runs beside the .NET FastTaskMgr, so every name another program or the system can see differs from the .NET app's: the executable (`FastTaskMgrRust.exe`), window title, settings folder, single-instance mutex and activation message, App Paths key, installer AppId, and release tags (`rust-v…`). The names come from `ftm_core::PRODUCT_NAME` and `PRODUCT_ID`.
 
 - `crates/ftm-core` - everything that is not UI: process and performance sampling, services, users, startup apps, settings, signed updates, and the `--self-check`. Its tests run against the live system, so they also document what each source returns on a real machine.
 - `crates/ftm-app` - the Win32 user interface. No GUI framework: windows, a list view for tables, and custom painting for the Performance page.
@@ -8,7 +8,7 @@ The app, as a Cargo workspace:
 ## Commands
 
 ```powershell
-cargo build --release                 # rust\target\release\FastTaskMgr.exe
+cargo build --release                 # rust\target\release\FastTaskMgrRust.exe
 cargo test                            # core and UI tests
 cargo run --release --example probe   # performance sources next to the PDH counters they replace
 cargo run --release --example probe -- timing   # what each sample costs
@@ -19,11 +19,13 @@ cargo run --release --example probe -- procs    # the process table as the sampl
 
 ## Running beside an installed copy
 
-The app is single-instance. Set `FASTTASKMGR_DEV` to any name to run a development instance with its own settings folder (`%LocalAppData%\FastTaskMgr.<name>`), its own single-instance slot, and `(<name>)` in its title:
+The app is single-instance. Set `FASTTASKMGR_DEV` to any name to run a development instance with its own settings folder (`%LocalAppData%\FastTaskMgrRust.<name>`), its own single-instance slot, and `(<name>)` in its title. A development instance starts from default settings and does not check for updates by itself (each check spends GitHub's hourly request allowance, shared with the installed copies):
 
 ```powershell
-$env:FASTTASKMGR_DEV = "dev"; .\target\release\FastTaskMgr.exe
+$env:FASTTASKMGR_DEV = "dev"; .\target\release\FastTaskMgrRust.exe
 ```
+
+`FASTTASKMGR_DEV_DPI` (96 to 480) lays a development instance out at another display scale, for checking layouts on a 100% monitor.
 
 A development instance appends its time to first frame and memory to `dev-timing.log` in that folder. With `FASTTASKMGR_DEV_PROFILE=1` as well, it writes where the UI thread's time went every ten seconds to `dev-profile.log`.
 

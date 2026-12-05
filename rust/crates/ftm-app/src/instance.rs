@@ -2,6 +2,9 @@
 //! instead, through a registered message: the running window may be hidden in the tray (so
 //! it is no process's visible main window) or elevated (so the window has to opt in to
 //! messages from lower integrity levels).
+//!
+//! The .NET FastTaskMgr can run at the same time: its mutex, message and window title differ
+//! from these, so neither app mistakes the other for its running copy.
 
 use std::sync::OnceLock;
 
@@ -14,29 +17,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use ftm_core::settings::dev_instance;
 use ftm_core::win::{from_wide_nul, to_wide};
+use ftm_core::{PRODUCT_ID, PRODUCT_NAME};
 
 /// The main window's class.
 pub const MAIN_CLASS: &str = "FastTaskMgr.Main";
 
 pub fn window_title() -> String {
     match dev_instance() {
-        Some(name) => format!("FastTaskMgr ({name})"),
-        None => "FastTaskMgr".into(),
+        Some(name) => format!("{PRODUCT_NAME} ({name})"),
+        None => PRODUCT_NAME.into(),
     }
 }
 
 fn mutex_name() -> String {
-    // The same name the .NET builds used, so the two never run side by side.
+    // The .NET app's is Local\FastTaskMgr.SingleInstance.
     match dev_instance() {
-        Some(name) => format!("Local\\FastTaskMgr.SingleInstance.{name}"),
-        None => "Local\\FastTaskMgr.SingleInstance".into(),
+        Some(name) => format!("Local\\{PRODUCT_ID}.SingleInstance.{name}"),
+        None => format!("Local\\{PRODUCT_ID}.SingleInstance"),
     }
 }
 
 /// The message a second launch posts to the running window.
 pub fn activation_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(to_wide("FastTaskMgr.ActivateInstance.6E1C2F3A").as_ptr()) })
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(to_wide(&format!("{PRODUCT_ID}.ActivateInstance.6E1C2F3A")).as_ptr()) })
 }
 
 /// Ownership of the single-instance slot, held for the life of the process.
@@ -96,9 +100,7 @@ pub fn activate_existing() {
             }
             let mut class = [0u16; 128];
             GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-            let class = from_wide_nul(&class);
-            // Also wake a .NET build's window (its class name starts with WindowsForms).
-            if class == MAIN_CLASS || class.starts_with("WindowsForms") {
+            if from_wide_nul(&class) == MAIN_CLASS {
                 // This launch holds the foreground right (the user just started it); pass it on.
                 AllowSetForegroundWindow(pid);
                 PostMessageW(hwnd, activation_message(), 0, 0);

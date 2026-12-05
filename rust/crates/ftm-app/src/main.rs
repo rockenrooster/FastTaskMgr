@@ -1,4 +1,5 @@
-//! FastTaskMgr: a fast, lightweight Task Manager for Windows.
+//! FastTaskMgr Rust: a fast, lightweight Task Manager for Windows. It installs and runs
+//! beside the .NET FastTaskMgr, with its own settings and update channel.
 
 #![windows_subsystem = "windows"]
 
@@ -23,8 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_CXSMICON, TranslateMessage,
 };
 
-use ftm_core::errlog;
 use ftm_core::settings::Settings;
+use ftm_core::{PRODUCT_NAME, errlog};
 use ftm_core::update::Version;
 use ftm_core::win::{shell, to_wide};
 
@@ -41,9 +42,25 @@ fn main() {
     if args.iter().any(|arg| arg.eq_ignore_ascii_case("--self-check")) {
         std::process::exit(self_check());
     }
+    if args.iter().any(|arg| arg.eq_ignore_ascii_case("--uninstall")) {
+        std::process::exit(uninstall());
+    }
 
     install_panic_hook();
     std::process::exit(run(&args));
+}
+
+/// Run by the uninstaller (elevated) before it deletes the program: if Task Manager shortcuts
+/// open this copy, give them back to Windows, or they would point at a missing file.
+fn uninstall() -> i32 {
+    let exe_path = std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+    match integration::set_task_manager_replacement(&exe_path, false) {
+        Ok(()) => 0,
+        Err(error) => {
+            errlog::write("Uninstall", &error.message);
+            1
+        }
+    }
 }
 
 /// Exercises the data layer against this machine; the exit code says whether it is healthy.
@@ -62,8 +79,8 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.to_string();
         errlog::write("Panic", &message);
-        let text = format!("FastTaskMgr hit an unexpected error and has to close.\n\n{message}\n\nDetails: {}", errlog::file_path().display());
-        unsafe { MessageBoxW(null_mut(), to_wide(&text).as_ptr(), to_wide("FastTaskMgr").as_ptr(), MB_OK | MB_ICONERROR) };
+        let text = format!("{PRODUCT_NAME} hit an unexpected error and has to close.\n\n{message}\n\nDetails: {}", errlog::file_path().display());
+        unsafe { MessageBoxW(null_mut(), to_wide(&text).as_ptr(), to_wide(PRODUCT_NAME).as_ptr(), MB_OK | MB_ICONERROR) };
     }));
 }
 

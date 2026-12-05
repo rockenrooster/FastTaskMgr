@@ -1,7 +1,10 @@
-//! Golden test for the update channel: the manifest and signature published with the last
-//! .NET release (v0.1.0.46) must verify against the key compiled into this build. If this
-//! ever fails, installed copies could not trust releases signed with the current CI key,
-//! or this build could not trust them, and the update path between the two is broken.
+//! Golden tests for update signing, with the manifest and signature published with the .NET
+//! app's release v0.1.0.46. Both apps' manifests are signed with the same CI key, so:
+//!
+//! - that signature must verify against the key compiled into this build, or this app could
+//!   not trust releases signed with the current CI key;
+//! - that manifest, validly signed as it is, must never be accepted as an update of this app,
+//!   whose releases form a separate channel (`rust-v` tags, FastTaskMgrRust-Setup.exe).
 
 use std::collections::HashMap;
 
@@ -21,16 +24,19 @@ impl Fetch for Published {
     }
 }
 
-fn published_release() -> Published {
+/// The .NET release's signed manifest, republished under a tag of this app's channel with the
+/// asset names this app looks for.
+fn replayed_under(tag: &str) -> Published {
+    let tags = format!(r#"[{{"ref":"refs/tags/{tag}","object":{{"sha":"0","type":"commit"}}}}]"#);
     let release = format!(
-        r#"{{"tag_name":"v0.1.0.46","html_url":"https://github.com/rockenrooster/FastTaskMgr/releases/tag/v0.1.0.46","assets":[
-            {{"name":"FastTaskMgr-Setup.exe","browser_download_url":"{SETUP_URL}","size":{SETUP_SIZE}}},
-            {{"name":"FastTaskMgr-Setup.exe.manifest.json","browser_download_url":"https://fixture/manifest","size":345}},
-            {{"name":"FastTaskMgr-Setup.exe.manifest.sig","browser_download_url":"https://fixture/signature","size":384}},
-            {{"name":"FastTaskMgr.exe","browser_download_url":"https://fixture/portable","size":1311416}}]}}"#
+        r#"{{"tag_name":"{tag}","html_url":"https://github.com/rockenrooster/FastTaskMgr/releases/tag/{tag}","assets":[
+            {{"name":"FastTaskMgrRust-Setup.exe","browser_download_url":"{SETUP_URL}","size":{SETUP_SIZE}}},
+            {{"name":"FastTaskMgrRust-Setup.exe.manifest.json","browser_download_url":"https://fixture/manifest","size":345}},
+            {{"name":"FastTaskMgrRust-Setup.exe.manifest.sig","browser_download_url":"https://fixture/signature","size":384}}]}}"#
     );
     Published(HashMap::from([
-        (update::latest_release_api(), (200, release.into_bytes())),
+        (update::release_tags_api(), (200, tags.into_bytes())),
+        (update::release_api(tag), (200, release.into_bytes())),
         ("https://fixture/manifest".to_string(), (200, MANIFEST.to_vec())),
         ("https://fixture/signature".to_string(), (200, SIGNATURE.to_vec())),
     ]))
@@ -56,28 +62,17 @@ fn any_change_to_the_manifest_or_signature_is_rejected() {
 }
 
 #[test]
-fn an_older_install_is_offered_the_published_release() {
-    let result = update::check_release(&published_release(), Version([0, 1, 0, 45]), PUBLIC_KEY_PEM);
-    assert!(result.is_update_available && result.can_download && result.can_install, "{}", result.message);
-    assert_eq!(result.message, "Update available.");
-    assert_eq!(result.download_url.as_deref(), Some(SETUP_URL));
-    assert_eq!(result.asset_size_bytes, SETUP_SIZE);
-    assert_eq!(result.asset_sha256.as_deref(), Some("7e2fda7b2594e609950f187dda30291cede102a7d893a2aebbbeddab23f46ede"));
-    assert_eq!(result.latest_version, Some(Version([0, 1, 0, 46])));
+fn the_dotnet_release_is_never_offered_as_an_update() {
+    for tag in ["rust-v0.1.0.46", "rust-v9.0.0.0"] {
+        let result = update::check_release(&replayed_under(tag), Version([0, 1, 0, 45]), PUBLIC_KEY_PEM);
+        assert!(result.is_update_available, "{tag}");
+        assert!(!result.can_download && !result.can_install && result.download_url.is_none(), "{tag}");
+        assert_eq!(result.message, "Update found, but manifest validation failed: manifest tag does not match release tag.");
+    }
 }
 
 #[test]
-fn this_build_is_not_offered_the_older_release() {
-    // 0.2.0.0 is newer than every .NET release: neither an update nor an install (which
-    // would be a downgrade) is offered.
-    let result = update::check_release(&published_release(), Version([0, 2, 0, 0]), PUBLIC_KEY_PEM);
-    assert!(!result.is_update_available && !result.can_download && !result.can_install);
-    assert_eq!(result.message, "FastTaskMgr is up to date.");
-}
-
-#[test]
-fn the_same_version_may_install_itself() {
-    // A portable copy of the latest release can install the signed installer of the same version.
-    let result = update::check_release(&published_release(), Version([0, 1, 0, 46]), PUBLIC_KEY_PEM);
-    assert!(!result.is_update_available && !result.can_download && result.can_install);
+fn the_dotnet_release_tags_are_not_this_apps_versions() {
+    assert_eq!(update::tag_version("v0.1.0.46"), None);
+    assert_eq!(update::tag_version("rust-v0.1.0.46"), Some(Version([0, 1, 0, 46])));
 }

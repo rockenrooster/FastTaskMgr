@@ -144,7 +144,7 @@ impl StartupPage {
         match startup::set_enabled(item, enabled) {
             Ok(()) => self.load(),
             Err(error) if error.is_access_denied() && item.scope != StartupScope::CurrentUser => {
-                message_box(self.hwnd.get(), "Run FastTaskMgr as administrator to change startup apps that run for all users.", "Startup apps", MB_OK | MB_ICONWARNING);
+                message_box(self.hwnd.get(), &format!("Run {} as administrator to change startup apps that run for all users.", ftm_core::PRODUCT_NAME), "Startup apps", MB_OK | MB_ICONWARNING);
             }
             Err(error) => {
                 message_box(self.hwnd.get(), &error.message, "Startup apps", MB_OK | MB_ICONERROR);
