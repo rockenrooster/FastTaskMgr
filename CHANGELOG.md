@@ -5,7 +5,7 @@ All notable changes to FastTaskMgr are documented here.
 ## Unreleased
 
 ### Changed
-- FastTaskMgr is rewritten in Rust on plain Win32 and no longer needs the .NET Desktop Runtime. The download is a single 1.1 MB executable.
+- FastTaskMgr is rewritten in Rust on plain Win32 and no longer needs the .NET Desktop Runtime. The app is a single executable of under 1 MB.
 - Starts about four times faster: the first complete window paints about 70 ms after launch instead of about 275 ms (on a 32-thread machine).
 - Uses about a seventh of the memory: about 7 MB private and 24 MB working set instead of 50 MB and 108 MB.
 - The Performance page uses about half the CPU it did. On the Processes page most of the remaining cost is the system's own process snapshot.

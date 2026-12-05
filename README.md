@@ -31,7 +31,7 @@ Measured on a Ryzen 9 5950X (32 threads, about 450 processes), window 1180x760, 
 | Private memory | about 50 MB | about 7 MB |
 | Working set | about 108 MB | about 24 MB |
 | CPU, Performance page open | about 11 ms per second | about 5 ms per second |
-| Download | 1.3 MB plus the .NET Desktop Runtime | 1.1 MB, nothing else |
+| Download | 1.3 MB plus the .NET Desktop Runtime | under 1 MB, nothing else |
 
 On the Processes page most of the remaining cost is the system's own process snapshot (about 7 ms of kernel time per refresh on that machine), which every task manager pays.
 
@@ -58,22 +58,13 @@ Requirements:
 - Visual Studio Build Tools with the MSVC x64 toolset and a Windows SDK
 - Inno Setup 6, only if building the installer locally
 
-Build:
+Build, run and test from the `rust` folder, where Cargo picks up the pinned toolchain and the static C runtime setting:
 
 ```powershell
-cargo build --release --manifest-path rust/Cargo.toml
-```
-
-Run:
-
-```powershell
-cargo run --release --manifest-path rust/Cargo.toml -p ftm-app
-```
-
-Test:
-
-```powershell
-cargo test --manifest-path rust/Cargo.toml
+cd rust
+cargo build --release
+cargo run --release -p ftm-app
+cargo test
 ```
 
 Run the diagnostic self-check:

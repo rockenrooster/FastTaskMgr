@@ -103,8 +103,22 @@ else {
 # The executable's version resource and update checks read this file at build time.
 [System.IO.File]::WriteAllText($versionPath, "$newVersion`n")
 
-RunCargo build --release --locked --manifest-path (Join-Path $rustDir "Cargo.toml") -p ftm-app
+# Cargo and rustup read rust\.cargo\config.toml (static C runtime) and rust\rust-toolchain.toml
+# from the current folder, not from the manifest's.
+Push-Location $rustDir
+try {
+    RunCargo build --release --locked -p ftm-app
+}
+finally {
+    Pop-Location
+}
 $builtExe = Join-Path $rustDir "target\release\FastTaskMgr.exe"
+
+# The exe must start on a clean Windows install, with no Visual C++ runtime DLLs.
+$exeText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtExe))
+if ($exeText -match '(?i)vcruntime\d+\.dll|api-ms-win-crt-') {
+    throw "FastTaskMgr.exe links the C runtime dynamically; rust\.cargo\config.toml was not applied."
+}
 
 # A GUI executable does not block the shell, so wait for the check explicitly.
 $check = Start-Process $builtExe -ArgumentList "--self-check" -NoNewWindow -Wait -PassThru
