@@ -239,6 +239,30 @@ fn timing() {
     });
 
     let started = Instant::now();
+    for _ in 0..10 {
+        let _ = perf::gpu::query_temperature_celsius();
+    }
+    println!("gpu temperature query:            {:>8.3} ms", started.elapsed().as_secs_f64() * 1000.0 / 10.0);
+    let started = Instant::now();
+    let mut healthy = 0;
+    for index in 0..=perf::disk::MAX_DISK_INDEX {
+        if perf::storage_health::query(index).is_some() {
+            healthy += 1;
+        }
+    }
+    println!("storage health pass (64 indexes): {:>8.3} ms ({healthy} SSDs)", started.elapsed().as_secs_f64() * 1000.0);
+    let started = Instant::now();
+    let mut thermal = ftm_core::win::perflib::PerfQuery::open(&ftm_core::win::perflib::THERMAL_ZONE_TEMPERATURE);
+    println!("thermal zone query open:          {:>8.3} ms", started.elapsed().as_secs_f64() * 1000.0);
+    let started = Instant::now();
+    for _ in 0..10 {
+        if let Some(query) = thermal.as_mut() {
+            let _ = query.collect();
+        }
+    }
+    println!("thermal zone collect:             {:>8.3} ms", started.elapsed().as_secs_f64() * 1000.0 / 10.0);
+
+    let started = Instant::now();
     let mut perf = PerfSampler::new();
     println!("perf sampler construction:        {:>8.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     let started = Instant::now();

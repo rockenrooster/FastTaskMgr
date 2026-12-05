@@ -10,8 +10,11 @@
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::{DT_NOPREFIX, DrawTextW, ExtTextOutW, GdiFlush, HDC, HFONT, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, TRANSPARENT};
+use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::{
+    DT_BOTTOM, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DrawTextW, ETO_CLIPPED, ExtTextOutW, GdiFlush,
+    GetTextExtentExPointW, GetTextExtentPoint32W, HDC, HFONT, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx, TRANSPARENT,
+};
 
 use super::gdi::{Canvas, Paint, to_pixel, with_wide};
 use super::win::client_size;
@@ -183,6 +186,10 @@ impl Surface<'_> {
     /// The area under a polyline, down to `floor`, blended with `alpha`. Points must be in
     /// increasing x; the top edge is anti-aliased.
     pub fn fill_under(&mut self, points: &[(f32, f32)], floor: i32, clip: &RECT, color: u32, alpha: u32) {
+        crate::dev::time("fill_under", || self.fill_under_now(points, floor, clip, color, alpha))
+    }
+
+    fn fill_under_now(&mut self, points: &[(f32, f32)], floor: i32, clip: &RECT, color: u32, alpha: u32) {
         let (Some(first), Some(last)) = (points.first(), points.last()) else {
             return;
         };
@@ -216,6 +223,10 @@ impl Surface<'_> {
     /// An anti-aliased polyline of the given half width, clipped to `clip`. Each pixel takes
     /// the strongest coverage of any segment, so joints are not drawn twice.
     pub fn polyline(&mut self, points: &[(f32, f32)], half_width: f32, clip: &RECT, color: u32, coverage: &mut Vec<u8>) {
+        crate::dev::time("polyline", || self.polyline_now(points, half_width, clip, color, coverage))
+    }
+
+    fn polyline_now(&mut self, points: &[(f32, f32)], half_width: f32, clip: &RECT, color: u32, coverage: &mut Vec<u8>) {
         if points.len() < 2 {
             return;
         }
@@ -291,22 +302,122 @@ impl Surface<'_> {
         }
     }
 
+    /// Text on up to two lines, broken at spaces; the second line ends with "..." when the
+    /// text does not fit. Much cheaper than DrawText's word wrapping, and the same result
+    /// for the short texts tiles show.
+    pub fn two_lines(&mut self, bounds: &RECT, text: &str, font: HFONT, color: u32, line_height: i32) {
+        if !self.visible(bounds) || text.is_empty() {
+            return;
+        }
+        self.gdi_pending = true;
+        let width = (bounds.right - bounds.left).max(0);
+        unsafe {
+            let previous = SelectObject(self.dc, font);
+            SetBkMode(self.dc, TRANSPARENT as i32);
+            SetTextColor(self.dc, color);
+            with_wide(text, |wide| {
+                let draw = |line: &[u16], y: i32| {
+                    let clip = RECT { left: bounds.left, top: y, right: bounds.right, bottom: y + line_height };
+                    ExtTextOutW(self.dc, bounds.left, y, ETO_CLIPPED, &clip, line.as_ptr(), line.len() as u32, null());
+                };
+                let fits = fit_count(self.dc, wide, width);
+                if fits >= wide.len() {
+                    draw(wide, bounds.top);
+                    return;
+                }
+
+                // Break at the last space that keeps the first line inside; a word longer than
+                // the line is cut instead. No-break spaces never break.
+                const SPACE: u16 = b' ' as u16;
+                let (first_end, second_start) = match wide[..=fits.min(wide.len() - 1)].iter().rposition(|unit| *unit == SPACE) {
+                    Some(space) if space > 0 => (space, space + 1),
+                    _ => (fits.max(1), fits.max(1)),
+                };
+                let first = trim_spaces(&wide[..first_end]);
+                draw(first, bounds.top);
+
+                let second = trim_spaces(&wide[second_start.min(wide.len())..]);
+                if second.is_empty() {
+                    return;
+                }
+                let second_top = bounds.top + line_height;
+                if fit_count(self.dc, second, width) >= second.len() {
+                    draw(second, second_top);
+                    return;
+                }
+                const ELLIPSIS: [u16; 3] = [b'.' as u16; 3];
+                let mut size = SIZE { cx: 0, cy: 0 };
+                GetTextExtentPoint32W(self.dc, ELLIPSIS.as_ptr(), 3, &mut size);
+                let keep = fit_count(self.dc, second, width - size.cx);
+                let mut line: Vec<u16> = trim_spaces(&second[..keep]).to_vec();
+                line.extend_from_slice(&ELLIPSIS);
+                draw(&line, second_top);
+            });
+            SelectObject(self.dc, previous);
+        }
+    }
+
     /// DrawText into `bounds` with DT_ `flags`; returns the text height.
     pub fn draw_text(&mut self, bounds: &RECT, text: &str, font: HFONT, color: u32, flags: u32) -> i32 {
         if !self.visible(bounds) || text.is_empty() {
             return 0;
         }
+        crate::dev::time("text", || self.draw_text_now(bounds, text, font, color, flags))
+    }
+
+    fn draw_text_now(&mut self, bounds: &RECT, text: &str, font: HFONT, color: u32, flags: u32) -> i32 {
         self.gdi_pending = true;
         let mut bounds = *bounds;
         unsafe {
             let previous = SelectObject(self.dc, font);
             SetBkMode(self.dc, TRANSPARENT as i32);
             SetTextColor(self.dc, color);
-            let height = with_wide(text, |wide| DrawTextW(self.dc, wide.as_ptr(), wide.len() as i32, &mut bounds, flags | DT_NOPREFIX));
+            let height = with_wide(text, |wide| {
+                // A single line that fits needs no layout: measuring it and drawing it with
+                // ExtTextOut costs a fraction of DrawText, which lays the line out again.
+                if flags & DT_SINGLELINE != 0 && flags & (DT_WORDBREAK | DT_CALCRECT) == 0 {
+                    let mut size = SIZE { cx: 0, cy: 0 };
+                    let width = bounds.right - bounds.left;
+                    let height = bounds.bottom - bounds.top;
+                    if GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut size) != 0 && size.cx <= width {
+                        let x = if flags & DT_CENTER != 0 {
+                            bounds.left + (width - size.cx) / 2
+                        } else if flags & DT_RIGHT != 0 {
+                            bounds.right - size.cx
+                        } else {
+                            bounds.left
+                        };
+                        let y = if flags & DT_VCENTER != 0 {
+                            bounds.top + (height - size.cy) / 2
+                        } else if flags & DT_BOTTOM != 0 {
+                            bounds.bottom - size.cy
+                        } else {
+                            bounds.top
+                        };
+                        ExtTextOutW(self.dc, x, y, ETO_CLIPPED, &bounds, wide.as_ptr(), wide.len() as u32, null());
+                        return size.cy;
+                    }
+                }
+                DrawTextW(self.dc, wide.as_ptr(), wide.len() as i32, &mut bounds, flags | DT_NOPREFIX)
+            });
             SelectObject(self.dc, previous);
             height
         }
     }
+}
+
+/// How many leading characters of `wide` fit in `width` pixels.
+fn fit_count(dc: HDC, wide: &[u16], width: i32) -> usize {
+    let mut fit = 0i32;
+    let mut size = SIZE { cx: 0, cy: 0 };
+    unsafe { GetTextExtentExPointW(dc, wide.as_ptr(), wide.len() as i32, width.max(0), &mut fit, std::ptr::null_mut(), &mut size) };
+    (fit.max(0) as usize).min(wide.len())
+}
+
+fn trim_spaces(text: &[u16]) -> &[u16] {
+    let start = text.iter().position(|unit| *unit != b' ' as u16).unwrap_or(text.len());
+    let end = text.iter().rposition(|unit| *unit != b' ' as u16).map_or(start, |end| end + 1);
+    &text[start..end.max(start)]
 }
 
 #[cfg(test)]

@@ -653,7 +653,7 @@ impl WindowProc for MainWindow {
         match msg {
             WM_ERASEBKGND => Some(1),
             WM_PAINT => {
-                self.paint(hwnd);
+                crate::dev::time("paint_main", || self.paint(hwnd));
                 Some(0)
             }
             WM_SIZE => {
@@ -737,7 +737,8 @@ impl WindowProc for MainWindow {
                 Some(0)
             }
             WM_APP_SAMPLED => {
-                self.on_sampled();
+                crate::dev::time("on_sampled", || self.on_sampled());
+                crate::dev::report_if_due();
                 Some(0)
             }
             WM_APP_SENSORS => {

@@ -6,7 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, GetDC, ReleaseDC, ScreenToClient, SelectObject};
+use windows_sys::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_TOP, DT_VCENTER, GetDC, ReleaseDC, ScreenToClient, SelectObject};
 use windows_sys::Win32::UI::Controls::{
     NMHDR, NMTTDISPINFOW, SetScrollInfo, TOOLTIPS_CLASSW, WM_MOUSELEAVE, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_POP, TTM_SETMAXTIPWIDTH, TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX,
     TTTOOLINFOW,
@@ -170,8 +170,11 @@ impl PerformancePage {
         };
         let readings = app.sensors.latest();
         let hidden = app.settings.borrow().hidden_performance_items.clone();
-        {
+        let (layout_changed, changed_stats) = {
             let mut state = self.state.borrow_mut();
+            let previous_stats = std::mem::take(&mut state.stats);
+            let previous_visible = state.visible.len();
+            let previous_selected = state.selected.clone();
             state.items = build_items(&sample, &readings);
             let visible: Vec<usize> = (0..state.items.len()).filter(|index| !hidden.contains(&state.items[*index].key)).collect();
             if !visible.iter().any(|index| state.items[*index].key == state.selected) {
@@ -182,15 +185,28 @@ impl PerformancePage {
                 state.hover = None;
             }
             build_detail(&mut state, &sample, &readings);
-        }
+            let layout_changed = state.visible.len() != previous_visible || state.selected != previous_selected || state.stats.len() != previous_stats.len();
+            let changed: Vec<usize> = (0..state.stats.len()).filter(|index| previous_stats.get(*index) != state.stats.get(*index)).collect();
+            (layout_changed, changed)
+        };
 
-        if let Some(windows) = self.windows.get() {
+        let Some(windows) = self.windows.get() else {
+            return;
+        };
+        if layout_changed {
             self.update_sidebar_scroll();
             self.layout_right();
-            invalidate(windows.sidebar);
-            invalidate(windows.detail);
             invalidate(windows.stats);
+        } else {
+            // Most figures stay the same from one second to the next; repaint the others.
+            let (width, _) = client_size(windows.stats);
+            let state = self.state.borrow();
+            for index in changed_stats {
+                win::invalidate_rect(windows.stats, &self.stat_rect(index, width, state.stats.len(), state.stats_scroll));
+            }
         }
+        invalidate(windows.sidebar);
+        invalidate(windows.detail);
     }
 
     fn on_screen(&self) -> bool {
@@ -356,7 +372,7 @@ impl PerformancePage {
                 let title = rect(text_left, tile.top + metrics.px(7), tile.right - metrics.px(4), tile.top + metrics.px(7) + title_height);
                 surface.draw_text(&title, &item.title, metrics.bold, theme.fore, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
                 let subtitle = rect(text_left, title.bottom, title.right, title.bottom + subtitle_height);
-                surface.draw_text(&subtitle, &item.subtitle, metrics.font, theme.fore, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS);
+                surface.two_lines(&subtitle, &item.subtitle, metrics.font, theme.fore, metrics.line);
             }
         });
     }
@@ -598,9 +614,9 @@ impl PerformancePage {
             WM_ERASEBKGND => Some(1),
             WM_PAINT => {
                 match part {
-                    Part::Sidebar => self.paint_sidebar(hwnd),
-                    Part::Detail => self.paint_detail(hwnd),
-                    Part::Stats => self.paint_stats(hwnd),
+                    Part::Sidebar => crate::dev::time("paint_sidebar", || self.paint_sidebar(hwnd)),
+                    Part::Detail => crate::dev::time("paint_detail", || self.paint_detail(hwnd)),
+                    Part::Stats => crate::dev::time("paint_stats", || self.paint_stats(hwnd)),
                 }
                 Some(0)
             }
@@ -848,7 +864,7 @@ impl Page for PerformancePage {
 
     fn changed(&self, change: Change) {
         match change {
-            Change::Perf | Change::Sensors if self.on_screen() => self.render(),
+            Change::Perf | Change::Sensors if self.on_screen() => crate::dev::time("perf_render", || self.render()),
             Change::Settings => self.update_sensor_polling(),
             _ => {}
         }

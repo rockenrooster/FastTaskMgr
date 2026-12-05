@@ -405,7 +405,7 @@ impl Table {
                 CDRF_NOTIFYITEMDRAW as LRESULT
             }
             CDDS_ITEMPREPAINT => {
-                self.draw_row(draw, source);
+                crate::dev::time("table_row", || self.draw_row(draw, source));
                 CDRF_SKIPDEFAULT as LRESULT
             }
             _ => CDRF_DODEFAULT as LRESULT,

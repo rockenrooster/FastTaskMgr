@@ -42,3 +42,64 @@ pub fn first_frame() {
         let _ = file.write_all(line.as_bytes());
     }
 }
+
+thread_local! {
+    static TIMES: std::cell::RefCell<Vec<(&'static str, u32, std::time::Duration)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WINDOW_START: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| dev_instance().is_some() && std::env::var_os("FASTTASKMGR_DEV_PROFILE").is_some())
+}
+
+/// Runs `body`, adding its duration to `label` when profiling a dev build.
+pub fn time<R>(label: &'static str, body: impl FnOnce() -> R) -> R {
+    if !enabled() {
+        return body();
+    }
+    let started = std::time::Instant::now();
+    let result = body();
+    let elapsed = started.elapsed();
+    TIMES.with(|times| {
+        let mut times = times.borrow_mut();
+        match times.iter_mut().find(|(known, _, _)| *known == label) {
+            Some((_, count, total)) => {
+                *count += 1;
+                *total += elapsed;
+            }
+            None => times.push((label, 1, elapsed)),
+        }
+    });
+    result
+}
+
+/// Every 10 seconds, writes where the UI thread's time went and starts over.
+pub fn report_if_due() {
+    if !enabled() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let start = WINDOW_START.with(|start| *start.get().get_or_insert(now));
+    if now.duration_since(start).as_secs() < 10 {
+        if WINDOW_START.with(|cell| cell.get().is_none()) {
+            WINDOW_START.with(|cell| cell.set(Some(now)));
+        }
+        return;
+    }
+    let seconds = now.duration_since(start).as_secs_f64();
+    WINDOW_START.with(|cell| cell.set(Some(now)));
+    let line = TIMES.with(|times| {
+        let mut times = times.borrow_mut();
+        let line = times
+            .iter()
+            .map(|(label, count, total)| format!("{label}={:.3}ms/s(n={count})", total.as_secs_f64() * 1000.0 / seconds))
+            .collect::<Vec<_>>()
+            .join(" ");
+        times.clear();
+        line
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("dev-profile.log")) {
+        let _ = file.write_all(format!("{line}\r\n").as_bytes());
+    }
+}
