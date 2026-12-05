@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DELETE};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetScrollPos, SB_HORZ, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_SETREDRAW, WS_CHILD, WS_TABSTOP,
+    GetScrollPos, SB_HORZ, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_SETREDRAW, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
     WS_VISIBLE,
 };
 use windows_sys::w;
@@ -94,7 +94,16 @@ pub struct Table {
 
 impl Table {
     pub fn create(parent: HWND, id: i32, columns: &'static [Column]) -> Rc<Table> {
-        let hwnd = create_control(w!("SysListView32"), "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, 0, parent, id);
+        // A border around the list, as in the .NET app (ListView's default Fixed3D border).
+        // Grid lines are drawn with the rows.
+        let hwnd = create_control(
+            w!("SysListView32"),
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+            WS_EX_CLIENTEDGE,
+            parent,
+            id,
+        );
         send(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
         let metrics = app().metrics.get();
         set_font(hwnd, metrics.font);

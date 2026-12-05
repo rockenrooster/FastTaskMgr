@@ -18,6 +18,7 @@ All notable changes to FastTaskMgr are documented here.
 - Ctrl+F jumps to the search box, Esc clears it, and F5 refreshes the current page.
 - Startup apps have a right-click menu.
 ### Fixed
+- Tables have a border around them again, as in the .NET app.
 - Install is no longer offered when the newest release is older than the running copy.
 - Uninstalling no longer leaves Task Manager shortcuts pointing at the deleted program: they go back to Windows Task Manager.
 - When another program already opens on Task Manager shortcuts, the setting says which one, instead of "already redirected by another debugger value". A leftover entry for a program that no longer exists is replaced.
