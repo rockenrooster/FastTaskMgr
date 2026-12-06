@@ -153,6 +153,9 @@ internal sealed class ProcessSampler : IDisposable
             cpuPercent,
             // Suspended (frozen UWP) processes count as 0, as in Task Manager: their pages can be reclaimed.
             entry.IsSuspended ? 0 : entry.PrivateWorkingSetBytes,
+            entry.WorkingSetBytes,
+            entry.PrivateWorkingSetBytes,
+            entry.PrivateBytes,
             diskBytesPerSecond,
             entry.ThreadCount,
             entry.HandleCount,

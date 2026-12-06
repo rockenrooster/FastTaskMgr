@@ -11,6 +11,8 @@ internal readonly record struct SystemProcessEntry(
     int ThreadCount,
     int HandleCount,
     long PrivateWorkingSetBytes,
+    long WorkingSetBytes,
+    long PrivateBytes,
     long CreateTime,
     ulong CpuTime100ns,
     ulong IoTransferBytes,
@@ -61,6 +63,9 @@ internal sealed class SystemProcessReader : IDisposable
                 (int)info.NumberOfThreads,
                 (int)info.HandleCount,
                 Math.Max(0, info.WorkingSetPrivateSize),
+                (long)info.WorkingSetSize,
+                // Commit charge (PROCESS_MEMORY_COUNTERS_EX.PrivateUsage); PrivatePageCount holds the same bytes.
+                (long)info.PagefileUsage,
                 info.CreateTime,
                 (ulong)(info.KernelTime + info.UserTime),
                 (ulong)(info.ReadTransferCount + info.WriteTransferCount),
