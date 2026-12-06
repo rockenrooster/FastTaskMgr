@@ -1,5 +1,5 @@
-//! Details: one row per process with its user, architecture, priority, affinity,
-//! description, company and command line.
+//! Details: one row per process with its user, memory counters, architecture, priority,
+//! affinity, description, company and command line.
 
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
@@ -44,13 +44,16 @@ const MENU_PROPERTIES: u32 = 5;
 const MENU_SEARCH_ONLINE: u32 = 6;
 const MENU_PRIORITY_BASE: u32 = 100;
 
-static COLUMNS: [Column; 13] = [
+static COLUMNS: [Column; 16] = [
     column("Name", 170),
     column("PID", 72),
     column("Status", 112),
     column("User", 170),
     column_desc("CPU", 72),
     column_desc("Memory", 102),
+    column_desc("Working set", 102),
+    column_desc("Private working set", 140),
+    column_desc("Private bytes", 102),
     column("Arch", 70),
     column("Priority", 105),
     column("Affinity", 92),
@@ -75,17 +78,20 @@ impl GridModel for DetailsModel {
             3 => out.push_str(identity.user().unwrap_or("")),
             4 => format::push_percent(out, row.cpu_percent),
             5 => format::push_bytes_u64(out, row.memory),
-            6 => out.push_str(identity.architecture()),
-            7 => push_priority_name(out, row.base_priority),
-            8 => {
+            6 => format::push_bytes_u64(out, row.working_set),
+            7 => format::push_bytes_u64(out, row.private_working_set),
+            8 => format::push_bytes_u64(out, row.private_bytes),
+            9 => out.push_str(identity.architecture()),
+            10 => push_priority_name(out, row.base_priority),
+            11 => {
                 if let Some(mask) = identity.affinity() {
                     let _ = write!(out, "0x{mask:X}");
                 }
             }
-            9 => out.push_str(identity.description()),
-            10 => out.push_str(identity.company()),
-            11 => out.push_str(identity.command_line()),
-            12 => out.push_str(identity.path().unwrap_or("")),
+            12 => out.push_str(identity.description()),
+            13 => out.push_str(identity.company()),
+            14 => out.push_str(identity.command_line()),
+            15 => out.push_str(identity.path().unwrap_or("")),
             _ => {}
         }
     }
@@ -99,13 +105,16 @@ impl GridModel for DetailsModel {
             3 => cmp_text(x.user().unwrap_or(""), y.user().unwrap_or("")),
             4 => cmp_f64(a.cpu_percent, b.cpu_percent),
             5 => a.memory.cmp(&b.memory),
-            6 => x.architecture().cmp(y.architecture()),
-            7 => a.base_priority.cmp(&b.base_priority),
-            8 => x.affinity().cmp(&y.affinity()),
-            9 => cmp_text(x.description(), y.description()),
-            10 => cmp_text(x.company(), y.company()),
-            11 => cmp_text(x.command_line(), y.command_line()),
-            12 => cmp_text(x.path().unwrap_or(""), y.path().unwrap_or("")),
+            6 => a.working_set.cmp(&b.working_set),
+            7 => a.private_working_set.cmp(&b.private_working_set),
+            8 => a.private_bytes.cmp(&b.private_bytes),
+            9 => x.architecture().cmp(y.architecture()),
+            10 => a.base_priority.cmp(&b.base_priority),
+            11 => x.affinity().cmp(&y.affinity()),
+            12 => cmp_text(x.description(), y.description()),
+            13 => cmp_text(x.company(), y.company()),
+            14 => cmp_text(x.command_line(), y.command_line()),
+            15 => cmp_text(x.path().unwrap_or(""), y.path().unwrap_or("")),
             _ => Ordering::Equal,
         }
     }

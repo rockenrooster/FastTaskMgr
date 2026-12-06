@@ -4,7 +4,8 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
-- Add upcoming user-visible changes here before tagging a release.
+### Added
+- Details has Working set, Private working set and Private bytes columns next to Memory. They come from the same process snapshot as Memory, so they add no cost.
 
 ## 0.2.0.3 - 2026-12-05
 

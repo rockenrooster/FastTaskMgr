@@ -154,6 +154,10 @@ pub struct ProcRow {
     /// Task Manager's Memory column: the private working set, or 0 while suspended (a frozen
     /// process's pages can be reclaimed).
     pub memory: u64,
+    pub working_set: u64,
+    pub private_working_set: u64,
+    /// Private committed bytes (Process Explorer's Private Bytes).
+    pub private_bytes: u64,
     /// Share of all logical processors, 0 to 100.
     pub cpu_percent: f64,
     /// Read plus write bytes per second.
@@ -305,6 +309,9 @@ impl ProcessSampler {
                 thread_count: raw.thread_count,
                 handle_count: raw.handle_count,
                 memory: if raw.suspended { 0 } else { raw.private_working_set },
+                working_set: raw.working_set,
+                private_working_set: raw.private_working_set,
+                private_bytes: raw.private_bytes,
                 cpu_percent,
                 disk_bytes_per_second,
                 status,

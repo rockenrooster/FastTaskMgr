@@ -26,6 +26,9 @@ const OFF_PROCESS_ID: usize = 80;
 const OFF_PARENT_ID: usize = 88;
 const OFF_HANDLE_COUNT: usize = 96;
 const OFF_SESSION_ID: usize = 100;
+const OFF_WORKING_SET: usize = 144;
+// PagefileUsage: the commit charge (PROCESS_MEMORY_COUNTERS_EX.PrivateUsage).
+const OFF_PRIVATE_BYTES: usize = 184;
 const OFF_READ_TRANSFER: usize = 232;
 const OFF_WRITE_TRANSFER: usize = 240;
 
@@ -44,6 +47,9 @@ pub struct RawProcess<'a> {
     pub thread_count: u32,
     pub handle_count: u32,
     pub private_working_set: u64,
+    pub working_set: u64,
+    /// Private committed bytes (Process Explorer's Private Bytes).
+    pub private_bytes: u64,
     pub create_time: i64,
     /// Kernel plus user time, in 100 ns units.
     pub cpu_time: u64,
@@ -168,6 +174,8 @@ impl<'a> Iterator for Processes<'a> {
             thread_count,
             handle_count: u32_at(entry, OFF_HANDLE_COUNT),
             private_working_set: (u64_at(entry, OFF_PRIVATE_WORKING_SET) as i64).max(0) as u64,
+            working_set: u64_at(entry, OFF_WORKING_SET),
+            private_bytes: u64_at(entry, OFF_PRIVATE_BYTES),
             create_time: u64_at(entry, OFF_CREATE_TIME) as i64,
             cpu_time: u64_at(entry, OFF_USER_TIME).wrapping_add(u64_at(entry, OFF_KERNEL_TIME)),
             io_bytes: u64_at(entry, OFF_READ_TRANSFER).wrapping_add(u64_at(entry, OFF_WRITE_TRANSFER)),
@@ -222,6 +230,9 @@ mod tests {
         assert!(mine.thread_count > 0);
         assert!(!mine.suspended);
         assert!(mine.create_time > 0);
+        // Wrong offsets would read neighbouring fields; these orderings hold for any live process.
+        assert!(mine.working_set >= mine.private_working_set && mine.working_set > 512 * 1024, "working set {}", mine.working_set);
+        assert!(mine.private_bytes >= mine.private_working_set, "private bytes {} < private working set {}", mine.private_bytes, mine.private_working_set);
         assert!(String::from_utf16_lossy(mine.name).to_ascii_lowercase().ends_with(".exe"));
         // The idle process comes first and has no name.
         let idle = snapshot.processes().next().expect("at least one process");
