@@ -7,6 +7,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# The version lives in rust/VERSION for FastTaskMgr Rust, and in the C# project file for the
+# .NET FastTaskMgr (branches without the rust folder). This script handles both. The two apps
+# are separate release channels: FastTaskMgr Rust is tagged rust-v<version> (from the rust
+# branch) and never becomes the repository's latest release, which the .NET app's v<version>
+# releases (from master) stay.
+$rustVersionPath = Join-Path $PSScriptRoot "rust\VERSION"
+$csprojPath = Join-Path $PSScriptRoot "src\FastTaskMgr\FastTaskMgr.csproj"
+$useRust = Test-Path $rustVersionPath
+
 function RunGit {
     & git @args
     if ($LASTEXITCODE -ne 0) {
@@ -17,7 +26,12 @@ function RunGit {
 function Get-VersionFromContent {
     param([string]$Content, [string]$Source)
 
-    if ($Content -notmatch '<AssemblyVersion>(\d+)\.(\d+)\.(\d+)\.(\d+)</AssemblyVersion>') {
+    if ($useRust) {
+        if ($Content.Trim() -notmatch '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
+            throw "No x.y.z.w version in $Source"
+        }
+    }
+    elseif ($Content -notmatch '<AssemblyVersion>(\d+)\.(\d+)\.(\d+)\.(\d+)</AssemblyVersion>') {
         throw "AssemblyVersion not found in $Source"
     }
 
@@ -25,12 +39,16 @@ function Get-VersionFromContent {
 }
 
 function Get-CurrentVersion {
-    $csprojPath = Join-Path $PSScriptRoot "src\FastTaskMgr\FastTaskMgr.csproj"
-    Get-VersionFromContent (Get-Content $csprojPath -Raw) $csprojPath
+    $path = if ($useRust) { $rustVersionPath } else { $csprojPath }
+    Get-VersionFromContent (Get-Content $path -Raw) $path
 }
 
 function Set-ProjectVersion {
-    $csprojPath = Join-Path $PSScriptRoot "src\FastTaskMgr\FastTaskMgr.csproj"
+    if ($useRust) {
+        [System.IO.File]::WriteAllText($rustVersionPath, "$Version`n")
+        return
+    }
+
     $content = Get-Content $csprojPath -Raw
     $content = $content -replace '<AssemblyVersion>.*?</AssemblyVersion>', "<AssemblyVersion>$Version</AssemblyVersion>"
     $content = $content -replace '<FileVersion>.*?</FileVersion>', "<FileVersion>$Version</FileVersion>"
@@ -39,9 +57,10 @@ function Set-ProjectVersion {
 
 function Get-DefaultReleaseVersion {
     $current = Get-CurrentVersion
-    $headContent = git show HEAD:src/FastTaskMgr/FastTaskMgr.csproj 2>$null
+    $headPath = if ($useRust) { "rust/VERSION" } else { "src/FastTaskMgr/FastTaskMgr.csproj" }
+    $headContent = git show "HEAD:$headPath" 2>$null
     if ($LASTEXITCODE -eq 0 -and $headContent) {
-        $headVersion = Get-VersionFromContent ($headContent -join "`n") "HEAD:src/FastTaskMgr/FastTaskMgr.csproj"
+        $headVersion = Get-VersionFromContent ($headContent -join "`n") "HEAD:$headPath"
         if ($current -gt $headVersion) {
             return $current.ToString()
         }
@@ -107,7 +126,8 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = Get-DefaultReleaseVersion
 }
 
-$tag = "v$Version"
+$tag = if ($useRust) { "rust-v$Version" } else { "v$Version" }
+$setupName = if ($useRust) { "FastTaskMgrRust-Setup.exe" } else { "FastTaskMgr-Setup.exe" }
 Write-Host "Releasing $tag" -ForegroundColor Cyan
 
 $branch = (git branch --show-current).Trim()
@@ -161,4 +181,4 @@ RunGit push -u origin $branch
 RunGit tag $tag
 RunGit push origin $tag
 
-Write-Host "Pushed $branch and $tag. GitHub Actions will build and upload FastTaskMgr-Setup.exe." -ForegroundColor Green
+Write-Host "Pushed $branch and $tag. GitHub Actions will build and upload $setupName." -ForegroundColor Green

@@ -1,3 +1,5 @@
+# Builds FastTaskMgr Rust: FastTaskMgrRust.exe, FastTaskMgrRust-Setup.exe and the signed update
+# manifest. It installs beside the .NET FastTaskMgr, which is built from master.
 param(
     [string]$Version,
     [switch]$NoIncrement
@@ -5,10 +7,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function RunDotnet {
-    & dotnet @args
+function RunCargo {
+    & cargo @args
     if ($LASTEXITCODE -ne 0) {
-        throw "dotnet $($args -join ' ') failed"
+        throw "cargo $($args -join ' ') failed"
     }
 }
 
@@ -36,12 +38,13 @@ function Write-SignedUpdateManifest {
 
     $setupItem = Get-Item $SetupPath
     $setupHash = (Get-FileHash $SetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Releases of this app are tagged rust-v<version>; the app accepts no other tag or asset name.
     $manifestJson = [ordered]@{
         schemaVersion = 1
         version = $Version
-        tag = "v$Version"
-        assetName = "FastTaskMgr-Setup.exe"
-        downloadUrl = "https://github.com/rockenrooster/FastTaskMgr/releases/download/v$Version/FastTaskMgr-Setup.exe"
+        tag = "rust-v$Version"
+        assetName = "FastTaskMgrRust-Setup.exe"
+        downloadUrl = "https://github.com/rockenrooster/FastTaskMgr/releases/download/rust-v$Version/FastTaskMgrRust-Setup.exe"
         sha256 = $setupHash
         sizeBytes = $setupItem.Length
         createdUtc = (Get-Date).ToUniversalTime().ToString("o")
@@ -79,9 +82,13 @@ function Write-SignedUpdateManifest {
     }
 }
 
-$csprojPath = Join-Path $PSScriptRoot "src\FastTaskMgr\FastTaskMgr.csproj"
-$innoScript = Join-Path $PSScriptRoot "installer\FastTaskMgr.iss"
-$content = Get-Content $csprojPath -Raw
+$rustDir = Join-Path $PSScriptRoot "rust"
+$versionPath = Join-Path $rustDir "VERSION"
+$innoScript = Join-Path $PSScriptRoot "installer\FastTaskMgrRust.iss"
+$current = (Get-Content $versionPath -Raw).Trim()
+if ($current -notmatch '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
+    throw "rust\VERSION must be x.y.z.w"
+}
 
 if ($Version) {
     if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
@@ -89,50 +96,64 @@ if ($Version) {
     }
     $newVersion = $Version
 }
-elseif ($content -match '<AssemblyVersion>(\d+)\.(\d+)\.(\d+)\.(\d+)</AssemblyVersion>') {
-    if ($NoIncrement) {
-        $newVersion = "$($matches[1]).$($matches[2]).$($matches[3]).$($matches[4])"
-    }
-    else {
-        $newVersion = "$($matches[1]).$($matches[2]).$($matches[3]).$([int]$matches[4] + 1)"
-    }
+elseif ($NoIncrement) {
+    $newVersion = $current
 }
 else {
-    throw "AssemblyVersion not found in $csprojPath"
+    $newVersion = "$($matches[1]).$($matches[2]).$($matches[3]).$([int]$matches[4] + 1)"
 }
 
-$content = $content -replace '<AssemblyVersion>.*?</AssemblyVersion>', "<AssemblyVersion>$newVersion</AssemblyVersion>"
-$content = $content -replace '<FileVersion>.*?</FileVersion>', "<FileVersion>$newVersion</FileVersion>"
-Set-Content $csprojPath -Value $content -NoNewline
+# The executable's version resource and update checks read this file at build time.
+[System.IO.File]::WriteAllText($versionPath, "$newVersion`n")
 
-$publishDir = Join-Path $PSScriptRoot "src\FastTaskMgr\obj\script-publish"
+# Cargo and rustup read rust\.cargo\config.toml (static C runtime) and rust\rust-toolchain.toml
+# from the current folder, not from the manifest's.
+Push-Location $rustDir
+try {
+    RunCargo build --release --locked -p ftm-app
+}
+finally {
+    Pop-Location
+}
+$builtExe = Join-Path $rustDir "target\release\FastTaskMgrRust.exe"
+
+# The exe must start on a clean Windows install, with no Visual C++ runtime DLLs.
+$exeText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtExe))
+if ($exeText -match '(?i)vcruntime\d+\.dll|api-ms-win-crt-') {
+    throw "FastTaskMgrRust.exe links the C runtime dynamically; rust\.cargo\config.toml was not applied."
+}
+
+# A GUI executable does not block the shell, so wait for the check explicitly.
+$check = Start-Process $builtExe -ArgumentList "--self-check" -NoNewWindow -Wait -PassThru
+if ($check.ExitCode -ne 0) {
+    throw "FastTaskMgrRust.exe --self-check failed with exit code $($check.ExitCode)"
+}
+
+$publishDir = Join-Path $rustDir "target\publish"
 $artifactDir = Join-Path $PSScriptRoot "artifacts"
 Remove-Item $publishDir -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
+Copy-Item $builtExe $publishDir
 
-RunDotnet clean $csprojPath -c Release
-RunDotnet publish $csprojPath -c Release -r win-x64 --self-contained false -o $publishDir /p:PublishSingleFile=true /p:PublishReadyToRun=true
-
-$publishExe = Join-Path $publishDir "FastTaskMgr.exe"
-$artifactExe = Join-Path $artifactDir "FastTaskMgr.exe"
-$artifactSha = Join-Path $artifactDir "FastTaskMgr.exe.sha256"
-$setupArtifact = Join-Path $artifactDir "FastTaskMgr-Setup.exe"
-$setupSha = Join-Path $artifactDir "FastTaskMgr-Setup.exe.sha256"
-$setupManifest = Join-Path $artifactDir "FastTaskMgr-Setup.exe.manifest.json"
-$setupManifestSig = Join-Path $artifactDir "FastTaskMgr-Setup.exe.manifest.sig"
+$publishExe = Join-Path $publishDir "FastTaskMgrRust.exe"
+$artifactExe = Join-Path $artifactDir "FastTaskMgrRust.exe"
+$artifactSha = Join-Path $artifactDir "FastTaskMgrRust.exe.sha256"
+$setupArtifact = Join-Path $artifactDir "FastTaskMgrRust-Setup.exe"
+$setupSha = Join-Path $artifactDir "FastTaskMgrRust-Setup.exe.sha256"
+$setupManifest = Join-Path $artifactDir "FastTaskMgrRust-Setup.exe.manifest.json"
+$setupManifestSig = Join-Path $artifactDir "FastTaskMgrRust-Setup.exe.manifest.sig"
 
 New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
-Remove-Item (Join-Path $artifactDir "FastTaskMgr-Setup.ps1") -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $artifactDir "FastTaskMgr-Setup.ps1.sha256") -Force -ErrorAction SilentlyContinue
 Remove-Item $setupManifest, $setupManifestSig -Force -ErrorAction SilentlyContinue
 try {
     Copy-Item $publishExe $artifactExe -Force -ErrorAction Stop
 }
 catch {
-    throw "Could not replace $artifactExe. Close any running FastTaskMgr.exe from artifacts, then retry."
+    throw "Could not replace $artifactExe. Close any running FastTaskMgrRust.exe from artifacts, then retry."
 }
 
 $hash = (Get-FileHash $artifactExe -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash  FastTaskMgr.exe" | Set-Content $artifactSha
+"$hash  FastTaskMgrRust.exe" | Set-Content $artifactSha
 
 $iscc = Get-InnoCompiler
 if ($iscc) {
@@ -142,14 +163,14 @@ if ($iscc) {
     }
 
     $setupHash = (Get-FileHash $setupArtifact -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$setupHash  FastTaskMgr-Setup.exe" | Set-Content $setupSha
+    "$setupHash  FastTaskMgrRust-Setup.exe" | Set-Content $setupSha
     Write-SignedUpdateManifest -Version $newVersion -SetupPath $setupArtifact -ManifestPath $setupManifest -SignaturePath $setupManifestSig
 }
 elseif ($env:GITHUB_ACTIONS -eq "true") {
-    throw "Inno Setup 6 is required to build FastTaskMgr-Setup.exe."
+    throw "Inno Setup 6 is required to build FastTaskMgrRust-Setup.exe."
 }
 else {
-    Write-Warning "Inno Setup 6 not found; skipped FastTaskMgr-Setup.exe."
+    Write-Warning "Inno Setup 6 not found; skipped FastTaskMgrRust-Setup.exe."
     Remove-Item $setupArtifact, $setupSha, $setupManifest, $setupManifestSig -Force -ErrorAction SilentlyContinue
 }
 

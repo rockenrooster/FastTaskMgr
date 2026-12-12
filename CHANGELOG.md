@@ -6,10 +6,51 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+## 0.2.0.4 - 2026-12-06
+
+### Added
+- Details has Working set, Private working set and Private bytes columns next to Memory. They come from the same process snapshot as Memory, so they add no cost.
+
 ## 0.1.0.47 - 2026-12-06
 
 ### Added
 - Details has Working set, Private working set and Private bytes columns next to Memory. They come from the same process snapshot as Memory, so they add no cost.
+
+## 0.2.0.3 - 2026-12-05
+
+### Changed
+- Performance graphs fill their whole width from the start again, as in the .NET app: the history recorded so far is stretched across the graph until it is full, instead of filling in from the right over the first two minutes.
+
+## 0.2.0.2 - 2026-12-05
+
+### Changed
+- The page buttons on the left are filled instead of outlined, as in the .NET app, and the Performance tiles no longer have borders.
+
+## 0.2.0.1 - 2026-12-05
+
+### Fixed
+- The page buttons on the left and the Performance tiles have borders, which turn the accent color on hover.
+
+## 0.2.0.0 - 2026-12-05
+
+### Changed
+- FastTaskMgr Rust is FastTaskMgr rewritten in Rust on plain Win32. It needs no .NET Desktop Runtime: the app is a single executable of under 1 MB.
+- It installs beside the .NET FastTaskMgr as a separate app, `FastTaskMgrRust.exe` in `C:\Program Files\FastTaskMgr Rust`, with its own Start menu entry, settings and updates, and both can run at once. The first run copies the .NET app's settings, except "Always start as admin". Updates come from FastTaskMgr Rust releases (tagged `rust-v…`) only.
+- Compared with FastTaskMgr 0.1.0.46 on the same 32-thread machine, it shows its first complete window 3.5 to 7 times sooner: 75 ms after launch instead of 265 ms on the Processes page, and 55 ms instead of 392 ms on the Performance page.
+- It uses about a quarter of the memory: 5.1 MB instead of 22.6 MB on the Processes page (Task Manager's Memory column), and 8.8 MB instead of 31 MB after opening every page.
+- It uses less CPU time on every page: 5 ms per second instead of 29 on the Performance page, 13 instead of 30 on the Processes page (where most of the cost is the system's own process snapshot), and 1.5 instead of 9 to 10 while minimized.
+- Performance data no longer goes through the Windows performance-counter library: disk activity comes from each disk's own counters, the CPU clock from the kernel, and GPU utilization and thermal zones from the counter sets directly. All of it is there from the first second, with no warm-up.
+- Graphs keep a fixed time axis with the newest sample on the right, like Task Manager, instead of stretching a short history across the graph.
+- The window follows each monitor's display scaling instead of being stretched by Windows on a monitor with a different scale.
+- Dark mode also covers the title bar, menus, scroll bars, list headers and drop-down lists.
+- The Performance sidebar can be resized by dragging the splitter.
+- Ctrl+F jumps to the search box, Esc clears it, and F5 refreshes the current page.
+- Startup apps have a right-click menu.
+### Fixed
+- Tables have a border around them again, as in the .NET app.
+- Install is no longer offered when the newest release is older than the running copy.
+- Uninstalling no longer leaves Task Manager shortcuts pointing at the deleted program: they go back to Windows Task Manager.
+- When another program already opens on Task Manager shortcuts, the setting says which one, instead of "already redirected by another debugger value". A leftover entry for a program that no longer exists is replaced.
 
 ## 0.1.0.46 - 2026-11-23
 
