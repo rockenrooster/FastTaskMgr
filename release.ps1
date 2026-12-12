@@ -8,10 +8,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 # The version lives in rust/VERSION for FastTaskMgr Rust, and in the C# project file for the
-# .NET FastTaskMgr (branches without the rust folder). This script handles both. The two apps
-# are separate release channels: FastTaskMgr Rust is tagged rust-v<version> (from the rust
-# branch) and never becomes the repository's latest release, which the .NET app's v<version>
-# releases (from master) stay.
+# .NET FastTaskMgr (commits without the rust folder). This script handles both. FastTaskMgr
+# Rust is released from master, tagged rust-v<version>, and its newest release becomes the
+# repository's latest release. The .NET app, tagged v<version>, is no longer released; its
+# last release is v0.1.0.47.
 $rustVersionPath = Join-Path $PSScriptRoot "rust\VERSION"
 $csprojPath = Join-Path $PSScriptRoot "src\FastTaskMgr\FastTaskMgr.csproj"
 $useRust = Test-Path $rustVersionPath

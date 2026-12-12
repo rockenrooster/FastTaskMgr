@@ -4,7 +4,8 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
-- Add upcoming user-visible changes here before tagging a release.
+### Changed
+- FastTaskMgr Rust replaces the .NET FastTaskMgr as the app released here: it is built from `master`, and its newest release is the repository's latest release. Release tags stay `rust-v…` and the downloads keep their names. The .NET app is no longer released: 0.1.0.47 is its last version, and it does not install FastTaskMgr Rust releases, so install FastTaskMgr Rust to keep getting updates.
 
 ## 0.2.0.4 - 2026-12-06
 

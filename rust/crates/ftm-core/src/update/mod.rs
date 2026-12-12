@@ -1,9 +1,10 @@
 //! Signed updates from GitHub Releases.
 //!
-//! This app has its own release channel: releases tagged `rust-v0.2.0.0`, built from the rust
-//! branch. The .NET FastTaskMgr, installed beside it, follows the repository's latest release
-//! (`v0.1.0.46`, built from master); releases of this channel are never marked latest, and
-//! its releases are never offered here.
+//! This app has its own release channel: releases tagged `rust-v0.2.0.0`, built from master.
+//! The updater finds them by that tag prefix, not through the repository's latest release,
+//! although the newest of them is the latest release. The .NET FastTaskMgr, which can be
+//! installed beside it, follows the latest release and accepts only its own `v…` releases
+//! (the last is `v0.1.0.47`); those are never offered here.
 //!
 //! The trust boundary is the signed manifest, not the release host: a release offers an
 //! installer, a small JSON manifest (version, URL, size, SHA-256) and a signature over the

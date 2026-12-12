@@ -4,7 +4,7 @@
   <img src="src/FastTaskMgr/Assets/FastTaskMgr.png" alt="FastTaskMgr logo" width="96">
 </p>
 
-FastTaskMgr Rust is a fast, lightweight Windows 11 Task Manager alternative written in Rust on plain Win32: one small executable, no runtime to install. It is a rewrite of FastTaskMgr (C# / WinForms, on the `master` branch) and installs beside it as a separate app, with its own settings and updates.
+FastTaskMgr Rust is a fast, lightweight Windows 11 Task Manager alternative written in Rust on plain Win32: one small executable, no runtime to install. It is a rewrite of the .NET FastTaskMgr (C# / WinForms) and replaces it: FastTaskMgr Rust is the app developed and released here, and the .NET app's last release is 0.1.0.47. It installs as a separate app, so the two can still be installed side by side, each with its own settings and updates.
 
 **Status:** early public build. The app is usable, but the parity target is Windows 11 Task Manager and some pages are still partial.
 
@@ -21,7 +21,7 @@ FastTaskMgr Rust is a fast, lightweight Windows 11 Task Manager alternative writ
 - Dark mode throughout (title bar, menus, scroll bars, lists), per-monitor display scaling, tray icon restore when hide-on-minimize is enabled.
 - Signed update checks against GitHub Releases.
 
-## Beside FastTaskMgr
+## Beside the .NET FastTaskMgr
 
 FastTaskMgr Rust and the .NET FastTaskMgr can be installed and run at the same time:
 
@@ -29,12 +29,12 @@ FastTaskMgr Rust and the .NET FastTaskMgr can be installed and run at the same t
 | --- | --- | --- |
 | Program | `C:\Program Files\FastTaskMgr\FastTaskMgr.exe` | `C:\Program Files\FastTaskMgr Rust\FastTaskMgrRust.exe` |
 | Settings | `%LocalAppData%\FastTaskMgr` | `%LocalAppData%\FastTaskMgrRust` |
-| Updates | releases tagged `vX.Y.Z.W`, from `master` | releases tagged `rust-vX.Y.Z.W`, from the `rust` branch |
+| Updates | none after `v0.1.0.47`, its last release | releases tagged `rust-vX.Y.Z.W`, from `master` |
 
 - Each has its own Start menu entry, uninstaller and window title, and neither mistakes the other for its running copy.
 - On its first run FastTaskMgr Rust copies the .NET app's settings (theme, window, sorting, hidden tiles), except "Always start as admin". After that the two keep separate settings.
 - Only one program can open on Task Manager shortcuts (Ctrl+Shift+Esc). Turn the setting off in one app before turning it on in the other. Uninstalling FastTaskMgr Rust hands the shortcuts back to Windows if it had them.
-- Each app only installs its own updates. FastTaskMgr Rust releases are never marked as the repository's latest release, which the .NET app follows.
+- Each app only installs its own updates. FastTaskMgr Rust releases are the repository's latest release, which the .NET app checks but does not install, so it stays at 0.1.0.47. Install FastTaskMgr Rust to keep getting updates.
 
 ## Footprint
 
@@ -57,7 +57,7 @@ On the Processes, Details and Users pages much of the remaining cost is the Wind
 
 ## Download
 
-Get the newest release named "FastTaskMgr Rust" (tag `rust-v…`) from [GitHub Releases](https://github.com/rockenrooster/FastTaskMgr/releases). The release marked Latest is the .NET app's.
+Get the [latest release](https://github.com/rockenrooster/FastTaskMgr/releases/latest) from GitHub Releases. Releases named "FastTaskMgr Rust" (tag `rust-v…`) are this app; the older releases tagged `v0.1.…` are the .NET app.
 
 Recommended asset:
 
@@ -103,14 +103,14 @@ Artifacts are written to `artifacts\`. See [rust/README.md](rust/README.md) for 
 
 ## Release Notes For Maintainers
 
-Release FastTaskMgr Rust from the `rust` branch. Its tags use `rust-vX.Y.Z.W` (the .NET app's, from `master`, use `vX.Y.Z.W`); the version lives in `rust/VERSION`.
+Release FastTaskMgr Rust from `master`. Its tags use `rust-vX.Y.Z.W` (the .NET app's used `vX.Y.Z.W`); the version lives in `rust/VERSION`. Keep the `rust-v` prefix and the asset names: installed copies find their updates by the prefix and the installer's name, and OneClickTools downloads `FastTaskMgrRust.exe` from the newest `rust-v` release (see [oneclicktools.md](oneclicktools.md)).
 Add user-visible changes to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) as you go. `release.ps1` promotes those notes to a versioned section, and the release workflow publishes them as the GitHub release notes. If no notes are present, GitHub's auto-generated notes are used instead.
 
 ```powershell
 .\release.ps1 -Version 0.2.0.0   # tags rust-v0.2.0.0
 ```
 
-Tagged releases are built by GitHub Actions, and published without becoming the repository's latest release. Signed update manifests require the `FASTTASKMGR_UPDATE_SIGNING_PRIVATE_KEY_PEM` secret; both apps use the same key, and each accepts only manifests naming its own tag and installer.
+Tagged releases are built by GitHub Actions and published as the repository's latest release; rebuilding an older tag leaves Latest alone. Signed update manifests require the `FASTTASKMGR_UPDATE_SIGNING_PRIVATE_KEY_PEM` secret; both apps use the same key, and each accepts only manifests naming its own tag and installer.
 
 ## Known Gaps
 
@@ -124,7 +124,7 @@ See [PARITY.md](PARITY.md) for the detailed parity matrix.
 ## Repository Layout
 
 - `rust/` - the app: `ftm-core` (data, no UI) and `ftm-app` (the Win32 user interface).
-- `src/` - the .NET FastTaskMgr (C# / WinForms), which is developed and released from `master`; kept here for reference.
+- `src/` - the .NET FastTaskMgr (C# / WinForms), kept for reference. It is no longer released; its last release is `v0.1.0.47`.
 - `installer/` - the Inno Setup script.
 
 ## Privacy

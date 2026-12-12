@@ -1,5 +1,5 @@
 # Builds FastTaskMgr Rust: FastTaskMgrRust.exe, FastTaskMgrRust-Setup.exe and the signed update
-# manifest. It installs beside the .NET FastTaskMgr, which is built from master.
+# manifest. It installs beside the .NET FastTaskMgr (src\), which is no longer released.
 param(
     [string]$Version,
     [switch]$NoIncrement

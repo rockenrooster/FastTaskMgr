@@ -1,8 +1,9 @@
 name: Release FastTaskMgr Rust
 
-# FastTaskMgr Rust is released from the rust branch with rust-v<version> tags. The .NET
-# FastTaskMgr is released from master with v<version> tags by master's own workflow, and it
-# updates from the repository's latest release, so these releases are never marked latest.
+# FastTaskMgr Rust is released from master with rust-v<version> tags, and its newest release is
+# the repository's latest release. Installed copies and OneClickTools find releases by the
+# rust-v prefix and the asset names, so keep both (see oneclicktools.md). The .NET
+# FastTaskMgr in src/ is no longer released; its v<version> releases end at v0.1.0.47.
 on:
   push:
     tags:
@@ -92,12 +93,24 @@ jobs:
             gh api "repos/$repo/releases/generate-notes" -f tag_name=$env:TAG -q .body | Set-Content $notesPath -Encoding utf8NoBOM
           }
 
-          # --latest=false: the repository's latest release stays the .NET app's.
+          # The newest rust-v release becomes the repository's latest release. Rebuilding an
+          # older tag leaves Latest where it is.
+          $refs = gh api --paginate "repos/$repo/git/matching-refs/tags/rust-v" --jq '.[].ref'
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not list the rust-v tags."
+          }
+          $newest = $refs |
+            ForEach-Object { if ($_ -match '^refs/tags/rust-v(\d+\.\d+\.\d+\.\d+)$') { [version]$matches[1] } } |
+            Sort-Object -Descending |
+            Select-Object -First 1
+          $latest = if ([version]$env:VERSION -ge $newest) { "true" } else { "false" }
+          Write-Host "Newest rust-v tag is $newest; latest=$latest for $env:TAG"
+
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release edit $env:TAG --notes-file $notesPath --latest=false
+            gh release edit $env:TAG --notes-file $notesPath "--latest=$latest"
             gh release upload $env:TAG @assets --clobber
           }
           else {
-            gh release create $env:TAG @assets --verify-tag --title "FastTaskMgr Rust $env:VERSION" --notes-file $notesPath --latest=false
+            gh release create $env:TAG @assets --verify-tag --title "FastTaskMgr Rust $env:VERSION" --notes-file $notesPath "--latest=$latest"
           }
