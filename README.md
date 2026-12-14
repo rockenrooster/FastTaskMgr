@@ -1,44 +1,61 @@
-# FastTaskMgr Rust
-
 <p align="center">
   <img src="src/FastTaskMgr/Assets/FastTaskMgr.png" alt="FastTaskMgr logo" width="96">
 </p>
 
-FastTaskMgr Rust is a fast, lightweight Windows 11 Task Manager alternative written in Rust on plain Win32: one small executable, no runtime to install. It is a rewrite of the .NET FastTaskMgr (C# / WinForms) and replaces it: FastTaskMgr Rust is the app developed and released here, and the .NET app's last release is 0.1.0.47. It installs as a separate app, so the two can still be installed side by side, each with its own settings and updates.
+<h1 align="center">FastTaskMgr</h1>
 
-**Status:** early public build. The app is usable, but the parity target is Windows 11 Task Manager and some pages are still partial.
+<p align="center">
+  <b>A fast, lightweight Task Manager for Windows 10 and 11.</b><br>
+  One small program (under 1 MB) written in Rust on plain Win32. Nothing else to install.
+</p>
+
+<p align="center">
+  <a href="https://github.com/rockenrooster/FastTaskMgr/releases/latest"><img alt="Download the latest release" src="https://img.shields.io/github/v/release/rockenrooster/FastTaskMgr?label=download&color=2f80ed"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0aa5c8">
+</p>
+
+<p align="center">
+  <img src="docs/images/performance.png" width="860" alt="FastTaskMgr's Performance page in dark mode: a graph for each of 32 logical processors, with memory, disks and the graphics card listed on the left">
+</p>
+
+It opens in about 75 ms, uses about 5 MB of memory, and looks and works like Windows 11's Task Manager: Processes,
+Performance, Startup apps, Users, Details and Services, in light or dark mode.
+
+## Download
+
+Get it from the [latest release](https://github.com/rockenrooster/FastTaskMgr/releases/latest):
+
+- **`FastTaskMgrRust-Setup.exe`**: the installer (needs administrator rights). Recommended.
+- **`FastTaskMgrRust.exe`**: the whole app in one file. Run it from anywhere.
+
+Windows 10 or 11, 64-bit. The app installs and shows itself as **FastTaskMgr Rust**.
+
+> Windows may say "Windows protected your PC" the first time, because the files are not signed with a paid
+> certificate. Click **More info**, then **Run anyway**.
+
+**Open it with Ctrl+Shift+Esc:** in Settings, turn on *Use FastTaskMgr Rust for Task Manager shortcuts* (this needs the
+app to run as administrator). Uninstalling hands the shortcut back to Windows.
 
 ## Features
 
-- Processes page with search, sorting, CPU, memory, and process I/O columns, plus end task, end process tree, and go to details.
-- Fast process sampling: one system snapshot call per refresh instead of per-process handle queries, on its own thread.
-- Performance page with CPU, memory, disk, network, and GPU tiles and graphs, including the live CPU clock, GPU and SSD temperature, and SSD remaining life. No performance-counter library on the steady path, so data is there from the first second.
-- Details page with user, working set, private working set, private bytes, architecture, description, company, command line, priority, and affinity, including set priority, set affinity, and end process tree.
-- Users page with per-session process, CPU, and memory rollup plus disconnect and sign off.
-- Services page backed by Service Control Manager APIs, with group column and go to details.
-- Startup apps page for registry and startup-folder entries and packaged (Store) apps.
-- Settings for theme, update speed, always-on-top, admin startup, and end-task confirmation.
-- Dark mode throughout (title bar, menus, scroll bars, lists), per-monitor display scaling, tray icon restore when hide-on-minimize is enabled.
-- Signed update checks against GitHub Releases.
+- **Processes:** search, sorting, CPU, memory and disk I/O columns; end task, end process tree, go to details.
+- **Performance:** CPU, memory, disk, network and GPU graphs, with the live CPU clock, GPU and SSD temperatures and SSD
+  remaining life. Data is there from the first second.
+- **Details:** user, working set, private working set, private bytes, architecture, description, company, command
+  line, priority and affinity; set priority, set affinity, end process tree.
+- **Users:** processes, CPU and memory per signed-in user; disconnect and sign off.
+- **Services:** start, stop and restart, with the group column and go to details.
+- **Startup apps:** registry and Startup folder entries, and Store apps.
+- **Settings:** theme (light, dark or follow Windows), update speed, always on top, start as administrator, confirm
+  before ending a task, hide to the tray when minimized.
+- Dark mode throughout (title bar, menus, scroll bars, lists), sharp at every display scale.
+- Signed updates from GitHub Releases.
 
-## Beside the .NET FastTaskMgr
+## How light it is
 
-FastTaskMgr Rust and the .NET FastTaskMgr can be installed and run at the same time:
-
-| | FastTaskMgr (.NET) | FastTaskMgr Rust |
-| --- | --- | --- |
-| Program | `C:\Program Files\FastTaskMgr\FastTaskMgr.exe` | `C:\Program Files\FastTaskMgr Rust\FastTaskMgrRust.exe` |
-| Settings | `%LocalAppData%\FastTaskMgr` | `%LocalAppData%\FastTaskMgrRust` |
-| Updates | none after `v0.1.0.47`, its last release | releases tagged `rust-vX.Y.Z.W`, from `master` |
-
-- Each has its own Start menu entry, uninstaller and window title, and neither mistakes the other for its running copy.
-- On its first run FastTaskMgr Rust copies the .NET app's settings (theme, window, sorting, hidden tiles), except "Always start as admin". After that the two keep separate settings.
-- Only one program can open on Task Manager shortcuts (Ctrl+Shift+Esc). Turn the setting off in one app before turning it on in the other. Uninstalling FastTaskMgr Rust hands the shortcuts back to Windows if it had them.
-- Each app only installs its own updates. FastTaskMgr Rust releases are the repository's latest release, which the .NET app checks but does not install, so it stays at 0.1.0.47. Install FastTaskMgr Rust to keep getting updates.
-
-## Footprint
-
-Both apps measured one after the other on a Ryzen 9 5950X (32 threads, about 460 processes) with the same settings: window 1180x760, Normal update speed. Medians of 10 launches for startup and 3 runs of 15 seconds for the rest (5 December 2026):
+Measured against the older .NET version of FastTaskMgr on a Ryzen 9 5950X (32 threads, about 460 processes) with the
+same settings: window 1180x760, Normal update speed. Medians of 10 launches for startup and 3 runs of 15 seconds for the
+rest (5 December 2026):
 
 | | FastTaskMgr (.NET) 0.1.0.46 | FastTaskMgr Rust 0.2.0.0 |
 | --- | --- | --- |
@@ -53,23 +70,47 @@ Both apps measured one after the other on a Ryzen 9 5950X (32 threads, about 460
 | Handles and threads, Processes page | 545 and 20 | 226 and 7 |
 | On disk | 1.25 MB, plus the .NET Desktop Runtime (171 MB) | 0.96 MB, nothing else |
 
-On the Processes, Details and Users pages much of the remaining cost is the Windows process snapshot, which both apps take once a second.
+On the Processes, Details and Users pages much of the remaining cost is the Windows process snapshot, which both apps
+take once a second.
 
-## Download
+## Known gaps
 
-Get the [latest release](https://github.com/rockenrooster/FastTaskMgr/releases/latest) from GitHub Releases. Releases named "FastTaskMgr Rust" (tag `rust-v…`) are this app; the older releases tagged `v0.1.…` are the .NET app.
+The target is Windows 11 Task Manager; some parts are not there yet:
 
-Recommended asset:
+- Windows Task Manager's exact grouping of processes.
+- Per-process GPU and network usage, startup impact, dump files and wait-chain analysis.
+- Some process and service actions need administrator rights; "access denied" is expected for protected or elevated
+  targets.
+- The Performance page is painted by the app, so screen readers do not see its figures; every other page uses standard
+  controls.
 
-- `FastTaskMgrRust-Setup.exe` - installer, requires admin.
+See [PARITY.md](PARITY.md) for the detailed comparison.
 
-Portable asset:
+## Privacy
 
-- `FastTaskMgrRust.exe` - the whole app in one executable.
+FastTaskMgr reads its data from Windows itself. It goes online only to check GitHub for updates and when you choose
+"search online" for a process.
 
-FastTaskMgr Rust targets Windows 10 and 11 x64.
+## Coming from the .NET FastTaskMgr?
 
-## Build From Source
+This repository used to release a C# / WinForms FastTaskMgr. FastTaskMgr Rust replaces it: the .NET app's last release
+is `v0.1.0.47`, and it will not install newer versions. The two are separate apps and can be installed side by side:
+
+| | FastTaskMgr (.NET) | FastTaskMgr Rust |
+| --- | --- | --- |
+| Program | `C:\Program Files\FastTaskMgr\FastTaskMgr.exe` | `C:\Program Files\FastTaskMgr Rust\FastTaskMgrRust.exe` |
+| Settings | `%LocalAppData%\FastTaskMgr` | `%LocalAppData%\FastTaskMgrRust` |
+| Updates | none after `v0.1.0.47`, its last release | releases tagged `rust-vX.Y.Z.W`, from `master` |
+
+- Each has its own Start menu entry, uninstaller and window title, and neither mistakes the other for its running copy.
+- On its first run FastTaskMgr Rust copies the .NET app's settings (theme, window, sorting, hidden tiles), except
+  "Always start as admin". After that the two keep separate settings.
+- Only one program can open on Task Manager shortcuts (Ctrl+Shift+Esc). Turn the setting off in one app before turning
+  it on in the other.
+- Releases named "FastTaskMgr Rust" (tag `rust-v…`) are this app; the older releases tagged `v0.1.…` are the .NET app.
+
+<details>
+<summary><b>Build from source</b></summary>
 
 Requirements:
 
@@ -93,43 +134,43 @@ Run the diagnostic self-check:
 rust\target\release\FastTaskMgrRust.exe --self-check
 ```
 
-Create local release artifacts without incrementing the version:
+Create local release artifacts without incrementing the version (written to `artifacts\`):
 
 ```powershell
 .\build.ps1 -NoIncrement
 ```
 
-Artifacts are written to `artifacts\`. See [rust/README.md](rust/README.md) for the code layout, development instances, and profiling.
+See [rust/README.md](rust/README.md) for the code layout, development instances and profiling.
 
-## Release Notes For Maintainers
-
-Release FastTaskMgr Rust from `master`. Its tags use `rust-vX.Y.Z.W` (the .NET app's used `vX.Y.Z.W`); the version lives in `rust/VERSION`. Keep the `rust-v` prefix and the asset names: installed copies find their updates by the prefix and the installer's name, and OneClickTools downloads `FastTaskMgrRust.exe` from the newest `rust-v` release (see [oneclicktools.md](oneclicktools.md)).
-Add user-visible changes to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) as you go. `release.ps1` promotes those notes to a versioned section, and the release workflow publishes them as the GitHub release notes. If no notes are present, GitHub's auto-generated notes are used instead.
-
-```powershell
-.\release.ps1 -Version 0.2.0.0   # tags rust-v0.2.0.0
-```
-
-Tagged releases are built by GitHub Actions and published as the repository's latest release; rebuilding an older tag leaves Latest alone. Signed update manifests require the `FASTTASKMGR_UPDATE_SIGNING_PRIVATE_KEY_PEM` secret; both apps use the same key, and each accepts only manifests naming its own tag and installer.
-
-## Known Gaps
-
-- Exact Windows Task Manager grouping is not implemented.
-- GPU per-process usage, per-process network, startup impact, dump creation, and wait-chain analysis are not implemented yet.
-- Some process and service actions require elevation. Access denied is expected for protected or elevated targets.
-- The Performance page is painted by the app, so screen readers do not see its figures; every other page uses standard controls.
-
-See [PARITY.md](PARITY.md) for the detailed parity matrix.
-
-## Repository Layout
+Repository layout:
 
 - `rust/` - the app: `ftm-core` (data, no UI) and `ftm-app` (the Win32 user interface).
-- `src/` - the .NET FastTaskMgr (C# / WinForms), kept for reference. It is no longer released; its last release is `v0.1.0.47`.
+- `src/` - the .NET FastTaskMgr (C# / WinForms), kept for reference. It is no longer released.
 - `installer/` - the Inno Setup script.
 
-## Privacy
+</details>
 
-FastTaskMgr Rust uses native Windows APIs for routine data collection. Network access is limited to GitHub release update checks and user-triggered "search online" actions.
+<details>
+<summary><b>Release notes for maintainers</b></summary>
+
+Release FastTaskMgr Rust from `master`. Its tags use `rust-vX.Y.Z.W` (the .NET app's used `vX.Y.Z.W`); the version
+lives in `rust/VERSION`. Keep the `rust-v` prefix and the asset names: installed copies find their updates by the prefix
+and the installer's name, and OneClickTools downloads `FastTaskMgrRust.exe` from the newest `rust-v` release (see
+[oneclicktools.md](oneclicktools.md)).
+
+Add user-visible changes to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) as you go. `release.ps1` promotes
+those notes to a versioned section, and the release workflow publishes them as the GitHub release notes. If no notes are
+present, GitHub's auto-generated notes are used instead.
+
+```powershell
+.\release.ps1 -Version 0.2.0.5   # tags rust-v0.2.0.5
+```
+
+Tagged releases are built by GitHub Actions and published as the repository's latest release; rebuilding an older tag
+leaves Latest alone. Signed update manifests require the `FASTTASKMGR_UPDATE_SIGNING_PRIVATE_KEY_PEM` secret; both apps
+use the same key, and each accepts only manifests naming its own tag and installer.
+
+</details>
 
 ## License
 
