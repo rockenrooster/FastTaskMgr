@@ -4,6 +4,10 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
+- Add upcoming user-visible changes here before tagging a release.
+
+## 0.2.0.5 - 2026-12-19
+
 ### Changed
 - FastTaskMgr Rust replaces the .NET FastTaskMgr as the app released here: it is built from `master`, and its newest release is the repository's latest release. Release tags stay `rust-v…` and the downloads keep their names. The .NET app is no longer released: 0.1.0.47 is its last version, and it does not install FastTaskMgr Rust releases, so install FastTaskMgr Rust to keep getting updates.
 - The Performance page uses a third less CPU in a small window and half as much in a large one, and its memory no longer grows with the window: 3 MB instead of 15 MB at 2560x1400.
@@ -12,7 +16,6 @@ All notable changes to FastTaskMgr are documented here.
 - While another page is open or the window is hidden, the Performance page's graphs are kept current for a quarter to a third less CPU, and process sampling also pauses while the window is on another virtual desktop or the display is off.
 - A drive, network path or driver that stops answering no longer freezes the whole app: only the figures that depend on it stop, and the page title says "not updating".
 - Updates are looked for once a day instead of at every start. Each check loads network libraries that stay in memory (2 to 3 MB).
-
 ### Fixed
 - Clicking a row in a list sorted by a changing column (CPU, for example) could make the whole list jump to wherever the row had moved.
 - Shift+click and Shift+arrow selected from a stale row after the list had re-sorted, so the wrong processes could be ended.
@@ -31,7 +34,6 @@ All notable changes to FastTaskMgr are documented here.
 - Declining the administrator prompt of an update leaves the app open and says so.
 - A settings file that cannot be read is kept as `settings.json.bad` instead of being replaced by the defaults.
 - Uninstalling closes a running copy first.
-
 ### Security
 - Windows' own libraries are only loaded from System32. A DLL with the right name in the app's folder (a Downloads folder, say) was loaded and run with the app's rights, as administrator if the app was.
 
