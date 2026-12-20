@@ -8,8 +8,10 @@ use std::any::Any;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -42,7 +44,6 @@ type TaskResult = (u64, Box<dyn Any + Send>);
 
 pub struct App {
     pub exe_path: String,
-    pub is_admin: bool,
     pub settings: RefCell<Settings>,
     pub theme: Cell<Theme>,
     pub metrics: Cell<Metrics>,
@@ -51,7 +52,11 @@ pub struct App {
     pub perf: RefCell<Option<Rc<PerfSample>>>,
     pub rows: RefCell<Rc<Vec<ProcRow>>>,
     pub sessions: RefCell<Rc<Vec<WtsSession>>>,
+    /// Processes and sessions.
     pub sampler: Sampler,
+    /// Performance data, on a thread of its own: its first sample takes longer than the process
+    /// snapshot, and a stuck drive or display driver must not freeze the process list.
+    pub perf_sampler: Sampler,
     pub sensors: Sensors,
     pub updates: Arc<UpdateService>,
     pub services: Arc<Mutex<ServiceRepository>>,
@@ -72,10 +77,9 @@ pub fn app() -> &'static App {
 
 impl App {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(version: Version, exe_path: String, is_admin: bool, settings: Settings, theme: Theme, metrics: Metrics, sampler: Sampler) -> App {
+    pub fn new(version: Version, exe_path: String, settings: Settings, theme: Theme, metrics: Metrics, sampler: Sampler, perf_sampler: Sampler) -> App {
         App {
             exe_path,
-            is_admin,
             settings: RefCell::new(settings),
             theme: Cell::new(theme),
             metrics: Cell::new(metrics),
@@ -85,6 +89,7 @@ impl App {
             rows: RefCell::new(Rc::new(Vec::new())),
             sessions: RefCell::new(Rc::new(Vec::new())),
             sampler,
+            perf_sampler,
             sensors: Sensors::new(),
             updates: Arc::new(UpdateService::new(version)),
             services: Arc::new(Mutex::new(ServiceRepository::new())),
@@ -113,7 +118,8 @@ impl App {
 
 /// Runs `work` on a worker thread and then `done` with its result on the UI thread.
 /// Results arrive through [`drain_tasks`], which the main window calls on WM_APP_TASK.
-pub fn run_task<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(T) + 'static) {
+/// False when no thread could be started (out of memory): `done` will not run then.
+pub fn run_task<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(T) + 'static) -> bool {
     let app = app();
     let id = app.next_task.get();
     app.next_task.set(id + 1);
@@ -135,6 +141,19 @@ pub fn run_task<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, do
     });
     if spawned.is_err() {
         app.tasks.borrow_mut().remove(&id);
+    }
+    spawned.is_ok()
+}
+
+/// Service actions running on task threads.
+pub static SERVICE_ACTIONS: AtomicU32 = AtomicU32::new(0);
+
+/// Exiting ends every thread, and a service whose restart is cut off stays stopped. The window
+/// is already gone; a restart gives up by itself in the end.
+pub fn finish_service_actions() {
+    let deadline = Instant::now() + ftm_core::services::STOP_TIMEOUT + Duration::from_secs(2);
+    while SERVICE_ACTIONS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

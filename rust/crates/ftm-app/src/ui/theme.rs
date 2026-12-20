@@ -5,11 +5,11 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, CreateFontIndirectW, CreateSolidBrush, DeleteObject, FW_BOLD, FW_NORMAL, GetDC, GetSysColor, GetTextMetricsW,
-    HBRUSH, HFONT, LOGFONTW, ReleaseDC, SelectObject, TEXTMETRICW,
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, CreateCompatibleDC, CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DT_SINGLELINE, DeleteDC, DeleteObject,
+    DrawTextW, FW_BOLD, FW_NORMAL, GetDC, GetSysColor, GetTextMetricsW, HBRUSH, HFONT, LOGFONTW, ReleaseDC, SelectObject, TEXTMETRICW,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Controls::SetWindowTheme;
@@ -275,6 +275,22 @@ impl Metrics {
     pub fn px(&self, value: i32) -> i32 {
         (value * self.dpi as i32 + 48) / 96
     }
+}
+
+/// Lays out one word in the UI font, on a device context of its own. The first DrawText of a
+/// process maps the system's font cache and sets up text shaping, which takes about 3 ms.
+pub fn warm_up_text() {
+    let metrics = Metrics::create(96);
+    let word = w!("Processes");
+    let mut bounds = RECT { left: 0, top: 0, right: 200, bottom: 40 };
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let previous = SelectObject(dc, metrics.font);
+        DrawTextW(dc, word, -1, &mut bounds, DT_CALCRECT | DT_SINGLELINE);
+        SelectObject(dc, previous);
+        DeleteDC(dc);
+    }
+    metrics.destroy();
 }
 
 #[cfg(test)]

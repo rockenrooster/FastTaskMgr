@@ -5,12 +5,13 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DT_NOPREFIX, DeleteDC, DeleteObject,
     DrawTextW, ETO_CLIPPED, ETO_OPAQUE, EndPaint, ExtTextOutW, GetTextExtentExPointW, GetTextExtentPoint32W, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
     SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows_sys::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
 
 pub const fn rgb(red: u8, green: u8, blue: u8) -> u32 {
     red as u32 | (green as u32) << 8 | (blue as u32) << 16
@@ -144,12 +145,21 @@ pub fn fit_count(hdc: HDC, wide: &[u16], width: i32) -> usize {
     (fit.max(0) as usize).min(wide.len())
 }
 
-/// A top-down 32-bit bitmap with its own device context. It only grows, so painting the
-/// same windows again allocates nothing; `release` gives the memory back.
+/// One block of pixel memory seen through a few top-down 32-bit bitmaps, one per window
+/// width. Windows paint in turn, so they can share the memory, and each still gets as many
+/// rows at a time as its own width leaves room for: one bitmap for all of them would have to
+/// be as wide as the widest window and as tall as the narrowest one needs. `release` gives
+/// the memory back.
 pub struct Canvas {
+    memory: HANDLE,
     dc: HDC,
-    bitmap: HBITMAP,
     previous: HGDIOBJ,
+    /// The one selected into `dc` is last.
+    bitmaps: Vec<Strip>,
+}
+
+struct Strip {
+    bitmap: HBITMAP,
     bits: *mut u32,
     width: i32,
     height: i32,
@@ -162,18 +172,44 @@ impl Default for Canvas {
 }
 
 impl Canvas {
+    /// 256K pixels are one megabyte.
+    pub const PIXELS: i32 = 256 * 1024;
+    /// Enough for the main window and the custom windows of one page.
+    const MAX_BITMAPS: usize = 5;
+
     pub const fn new() -> Self {
-        Self { dc: null_mut(), bitmap: null_mut(), previous: null_mut(), bits: null_mut(), width: 0, height: 0 }
+        Self { memory: null_mut(), dc: null_mut(), previous: null_mut(), bitmaps: Vec::new() }
     }
 
-    /// Makes the canvas at least `width` by `height`. Returns false if that failed.
-    pub fn ensure(&mut self, width: i32, height: i32) -> bool {
-        if width <= self.width && height <= self.height && !self.bitmap.is_null() {
-            return true;
+    /// Switches to a bitmap exactly `width` pixels wide and returns its height, or None when
+    /// it cannot be created. What was drawn before is lost.
+    pub fn select(&mut self, width: i32) -> Option<i32> {
+        if !(1..=Self::PIXELS).contains(&width) {
+            return None;
+        }
+        if let Some(index) = self.bitmaps.iter().position(|strip| strip.width == width) {
+            self.bitmaps[index..].rotate_left(1);
+        } else if let Some(strip) = self.create(width) {
+            if self.bitmaps.len() == Self::MAX_BITMAPS {
+                // The least recently used one. It is not selected: the last one is.
+                unsafe { DeleteObject(self.bitmaps.remove(0).bitmap) };
+            }
+            self.bitmaps.push(strip);
+        } else {
+            self.release();
+            return None;
         }
 
-        let (width, height) = (width.max(self.width).max(1), height.max(self.height).max(1));
-        self.release();
+        let strip = self.bitmaps.last()?;
+        let replaced = unsafe { SelectObject(self.dc, strip.bitmap) };
+        if self.previous.is_null() {
+            self.previous = replaced;
+        }
+        Some(strip.height)
+    }
+
+    fn create(&mut self, width: i32) -> Option<Strip> {
+        let height = Self::PIXELS / width;
         let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
         info.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -189,44 +225,40 @@ impl Canvas {
             biClrImportant: 0,
         };
         unsafe {
-            let dc = CreateCompatibleDC(null_mut());
-            let mut bits: *mut c_void = null_mut();
-            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if dc.is_null() || bitmap.is_null() || bits.is_null() {
-                if !bitmap.is_null() {
-                    DeleteObject(bitmap);
-                }
-                if !dc.is_null() {
-                    DeleteDC(dc);
-                }
-                return false;
+            if self.memory.is_null() {
+                self.memory = CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE, 0, Self::PIXELS as u32 * 4, null());
             }
-            self.previous = SelectObject(dc, bitmap);
-            self.dc = dc;
-            self.bitmap = bitmap;
-            self.bits = bits.cast();
+            if self.dc.is_null() {
+                self.dc = CreateCompatibleDC(null_mut());
+            }
+            if self.memory.is_null() || self.dc.is_null() {
+                return None;
+            }
+            let mut bits: *mut c_void = null_mut();
+            let bitmap = CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut bits, self.memory, 0);
+            if bitmap.is_null() {
+                return None;
+            }
+            if bits.is_null() {
+                DeleteObject(bitmap);
+                return None;
+            }
+            Some(Strip { bitmap, bits: bits.cast(), width, height })
         }
-        self.width = width;
-        self.height = height;
-        true
     }
 
     pub fn dc(&self) -> HDC {
         self.dc
     }
 
-    /// Pixels per row of the underlying bitmap (at least the width last asked for).
-    pub fn stride(&self) -> usize {
-        self.width as usize
-    }
-
-    /// The bitmap's pixels as 0x00RRGGBB, row by row from the top.
+    /// The selected bitmap's pixels as 0x00RRGGBB, row by row from the top, without gaps.
     pub fn pixels(&mut self) -> &mut [u32] {
-        if self.bits.is_null() {
-            return &mut [];
+        match self.bitmaps.last() {
+            // SAFETY: the bitmap holds exactly width * height 32-bit pixels and lives until it
+            // leaves the list. The other bitmaps' views of the memory are not used meanwhile.
+            Some(strip) => unsafe { std::slice::from_raw_parts_mut(strip.bits, strip.width as usize * strip.height as usize) },
+            None => &mut [],
         }
-        // SAFETY: the bitmap holds exactly width * height 32-bit pixels and lives until release().
-        unsafe { std::slice::from_raw_parts_mut(self.bits, self.width as usize * self.height as usize) }
     }
 
     /// Copies the canvas's top-left `width` by `height` pixels to `target` at (x, y).
@@ -237,21 +269,21 @@ impl Canvas {
     pub fn release(&mut self) {
         unsafe {
             if !self.dc.is_null() {
-                SelectObject(self.dc, self.previous);
+                if !self.previous.is_null() {
+                    SelectObject(self.dc, self.previous);
+                }
                 DeleteDC(self.dc);
             }
-            if !self.bitmap.is_null() {
-                DeleteObject(self.bitmap);
+            for strip in self.bitmaps.drain(..) {
+                DeleteObject(strip.bitmap);
+            }
+            if !self.memory.is_null() {
+                CloseHandle(self.memory);
             }
         }
-        // Field by field: assigning a whole new Canvas would drop this one, and its Drop
-        // calls release() again.
-        self.dc = std::ptr::null_mut();
-        self.bitmap = std::ptr::null_mut();
-        self.previous = std::ptr::null_mut();
-        self.bits = std::ptr::null_mut();
-        self.width = 0;
-        self.height = 0;
+        self.memory = null_mut();
+        self.dc = null_mut();
+        self.previous = null_mut();
     }
 }
 
@@ -275,18 +307,25 @@ mod tests {
     }
 
     #[test]
-    fn canvas_grows_and_keeps_its_size() {
+    fn every_width_gets_the_whole_canvas_memory() {
         let mut canvas = Canvas::new();
         assert!(canvas.pixels().is_empty());
-        assert!(canvas.ensure(40, 20));
-        assert_eq!(canvas.pixels().len(), 800);
-        canvas.pixels()[0] = 0x00AB_CDEF;
-        assert!(canvas.ensure(10, 10));
-        assert_eq!(canvas.stride(), 40);
-        assert_eq!(canvas.pixels()[0], 0x00AB_CDEF);
-        assert!(canvas.ensure(50, 10));
-        assert_eq!((canvas.stride(), canvas.pixels().len()), (50, 1000));
+        assert_eq!(canvas.select(0), None);
+        for width in [2542, 200, 2142, 1, 30_000, 7, 8, 9, 200, Canvas::PIXELS] {
+            let height = canvas.select(width).expect("a bitmap");
+            assert_eq!(height, Canvas::PIXELS / width);
+            assert_eq!(canvas.pixels().len(), (width * height) as usize);
+            assert!(canvas.bitmaps.len() <= Canvas::MAX_BITMAPS);
+            // GDI draws where the slice says the pixels are.
+            canvas.pixels().fill(0);
+            fill(canvas.dc(), &RECT { left: width - 1, top: height - 1, right: width, bottom: height }, rgb(1, 2, 3));
+            unsafe { windows_sys::Win32::Graphics::Gdi::GdiFlush() };
+            assert_eq!(canvas.pixels().last(), Some(&0x0001_0203));
+            assert_eq!(canvas.pixels().iter().filter(|pixel| **pixel != 0).count(), 1);
+        }
+        assert_eq!(canvas.select(Canvas::PIXELS + 1), None);
         canvas.release();
         assert!(canvas.pixels().is_empty());
+        assert!(canvas.select(100).is_some());
     }
 }

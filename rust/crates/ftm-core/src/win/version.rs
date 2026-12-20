@@ -8,7 +8,7 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Storage::FileSystem::{FILE_VER_GET_LOCALISED, FILE_VER_GET_NEUTRAL, GetFileVersionInfoExW, GetFileVersionInfoSizeExW, VerQueryValueW};
 
-use super::{from_wide_nul, to_wide};
+use super::{QuietDriveErrors, from_wide_nul, to_wide};
 
 /// US English with the Unicode, Windows-1252 and unspecified code pages.
 const FALLBACK_TRANSLATIONS: [u32; 3] = [0x0409_04B0, 0x0409_04E4, 0x0409_0000];
@@ -20,6 +20,8 @@ pub struct VersionStrings {
 }
 
 pub fn read(path: &str) -> VersionStrings {
+    // A program can outlive the card or disc it was started from.
+    let _quiet = QuietDriveErrors::new();
     let path = to_wide(path);
     let mut handle = 0u32;
     let size = unsafe { GetFileVersionInfoSizeExW(FILE_VER_GET_LOCALISED, path.as_ptr(), &mut handle) };

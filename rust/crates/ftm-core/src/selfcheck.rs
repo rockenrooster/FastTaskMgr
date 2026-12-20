@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::perf::gpu::busiest_engine_percent;
 use crate::perf::storage_health::{parse_ata_statistic, parse_nvme_health_log};
-use crate::perf::PerfSampler;
+use crate::perf::{Detail, PerfSampler};
 use crate::proc::{ProcessSampler, SampleOptions};
 use crate::services::ServiceRepository;
 use crate::startup::StartupRepository;
@@ -15,7 +15,7 @@ use crate::update::crypto;
 pub fn checks() -> Vec<(&'static str, bool)> {
     vec![
         ("process snapshot", process_snapshot_check()),
-        ("performance sample", PerfSampler::new().sample().total_memory_bytes > 0),
+        ("performance sample", PerfSampler::new().sample(Detail::Full).total_memory_bytes > 0),
         ("update trust", crypto::self_test()),
         ("gpu engine aggregation", gpu_engine_aggregation_check()),
         ("storage health parsing", storage_health_parsing_check()),

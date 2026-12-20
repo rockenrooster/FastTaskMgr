@@ -1,7 +1,6 @@
 //! Startup apps: the Run keys, startup folders and packaged app startup tasks.
 
 use std::cell::{Cell, OnceCell};
-use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -10,7 +9,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_ICONWARNING, 
 use ftm_core::startup::{self, StartupItem, StartupScope};
 use ftm_core::win::shell;
 
-use super::{Grid, GridEvent, GridModel, Page, PageKind, Toolbar, cmp_text, common_message, has, layout_table_page};
+use super::{Grid, GridEvent, GridModel, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page};
 use crate::app::{app, run_task};
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
@@ -44,14 +43,13 @@ impl GridModel for StartupModel {
         }
     }
 
-    fn compare(a: &StartupItem, b: &StartupItem, column: usize) -> Ordering {
+    fn sort_key(row: &StartupItem, column: usize) -> SortKey<'_> {
         match column {
-            0 => cmp_text(&a.name, &b.name),
-            1 => cmp_text(&a.publisher, &b.publisher),
-            2 => a.enabled.cmp(&b.enabled),
-            3 => cmp_text(&a.command, &b.command),
-            4 => cmp_text(&a.source, &b.source),
-            _ => Ordering::Equal,
+            0 => SortKey::Text(&row.name),
+            1 => SortKey::Text(&row.publisher),
+            2 => SortKey::Number(row.enabled as u64),
+            3 => SortKey::Text(&row.command),
+            _ => SortKey::Text(&row.source),
         }
     }
 
@@ -116,7 +114,7 @@ impl StartupPage {
         }
         let repository = app().startup.clone();
         let me = self.me.clone();
-        run_task(
+        let started = run_task(
             move || repository.lock().map(|mut repository| repository.list()).unwrap_or_default(),
             move |rows| {
                 let Some(page) = me.upgrade() else {
@@ -131,6 +129,9 @@ impl StartupPage {
                 }
             },
         );
+        if !started {
+            self.loading.set(false);
+        }
     }
 
     fn toggle(&self, enabled: bool) {

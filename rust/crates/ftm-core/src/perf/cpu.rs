@@ -4,8 +4,10 @@ use std::ptr::null;
 use std::sync::Arc;
 
 use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
+use windows_sys::Wdk::System::SystemServices::NtPowerInformation;
+use windows_sys::Win32::System::Threading::{GetActiveProcessorCount, GetActiveProcessorGroupCount};
 use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::Power::{CallNtPowerInformation, PROCESSOR_POWER_INFORMATION, ProcessorInformation};
+use windows_sys::Win32::System::Power::{PROCESSOR_POWER_INFORMATION, ProcessorInformation};
 use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformation, RelationCache, RelationProcessorCore, RelationProcessorPackage};
 use windows_sys::Win32::System::Threading::{GetSystemTimes, IsProcessorFeaturePresent, PF_VIRT_FIRMWARE_ENABLED};
 
@@ -17,6 +19,11 @@ const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: i32 = 8;
 const SYSTEM_PROCESSOR_PERFORMANCE_DISTRIBUTION: i32 = 100;
 const PROCESSOR_PERFORMANCE_SIZE: usize = 48;
 const LOGICAL_PROCESSOR_INFORMATION_SIZE: usize = 32;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformationEx(class: i32, input: *const std::ffi::c_void, input_length: u32, output: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CpuInfo {
@@ -100,19 +107,31 @@ impl CpuSampler {
         (total.saturating_sub(idle_delta) as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
     }
 
-    /// Utilization of each logical processor since the previous call.
-    pub fn sample_cores(&mut self, out: &mut Vec<f32>) {
+    /// Utilization of each logical processor since the previous call; returns the total.
+    pub fn sample_cores(&mut self, out: &mut Vec<f32>) -> f64 {
         out.clear();
+        // The plain call only covers the processor group the calling thread happens to be in.
         let capacity = self.core_buffer.len() * 8;
-        let mut returned = 0u32;
-        let status =
-            unsafe { NtQuerySystemInformation(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, self.core_buffer.as_mut_ptr().cast(), capacity as u32, &mut returned) };
-        if status < 0 || (returned as usize) < PROCESSOR_PERFORMANCE_SIZE {
-            return;
+        let mut filled = 0usize;
+        for group in 0..unsafe { GetActiveProcessorGroupCount() } {
+            let wanted = unsafe { GetActiveProcessorCount(group) } as usize * PROCESSOR_PERFORMANCE_SIZE;
+            let length = wanted.min(capacity - filled);
+            let mut returned = 0u32;
+            // SAFETY: `filled + length` never exceeds the buffer.
+            let status = unsafe {
+                NtQuerySystemInformationEx(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, (&group as *const u16).cast(), 2, self.core_buffer.as_mut_ptr().cast::<u8>().add(filled).cast(), length as u32, &mut returned)
+            };
+            if status < 0 {
+                break;
+            }
+            filled += (returned as usize).min(length);
+        }
+        if filled < PROCESSOR_PERFORMANCE_SIZE {
+            return 0.0;
         }
 
-        // SAFETY: the kernel wrote `returned` bytes, clamped to the buffer's size.
-        let data = unsafe { std::slice::from_raw_parts(self.core_buffer.as_ptr().cast::<u8>(), (returned as usize).min(capacity)) };
+        // SAFETY: the kernel wrote `filled` bytes, clamped to the buffer's size.
+        let data = unsafe { std::slice::from_raw_parts(self.core_buffer.as_ptr().cast::<u8>(), filled) };
         let mut current = Vec::with_capacity(data.len() / PROCESSOR_PERFORMANCE_SIZE);
         for entry in data.chunks_exact(PROCESSOR_PERFORMANCE_SIZE) {
             current.push(CoreTimes {
@@ -122,16 +141,20 @@ impl CpuSampler {
             });
         }
 
+        let (mut idle_sum, mut total_sum) = (0i64, 0i64);
         for (index, now) in current.iter().enumerate() {
             let percent = self.last_cores.get(index).map_or(0.0, |last| {
                 let idle = now.idle - last.idle;
                 let total = (now.kernel - last.kernel) + (now.user - last.user);
+                idle_sum += idle;
+                total_sum += total;
                 if total <= 0 { 0.0 } else { ((total - idle) as f64 / total as f64 * 100.0).clamp(0.0, 100.0) }
             });
             out.push(percent as f32);
         }
 
         self.last_cores = current;
+        if total_sum <= 0 { 0.0 } else { ((total_sum - idle_sum) as f64 / total_sum as f64 * 100.0).clamp(0.0, 100.0) }
     }
 
     /// The real clock in GHz, boost included, as Task Manager shows it.
@@ -158,6 +181,10 @@ impl CpuSampler {
         let status =
             unsafe { NtQuerySystemInformation(SYSTEM_PROCESSOR_PERFORMANCE_DISTRIBUTION, self.distribution_buffer.as_mut_ptr().cast(), capacity as u32, &mut returned) };
         if status < 0 {
+            if returned as usize > capacity {
+                // Many processors with many performance states; fits from the next sample on.
+                self.distribution_buffer = vec![0u64; returned as usize / 4];
+            }
             return None;
         }
 
@@ -254,15 +281,15 @@ fn read_cpu_info() -> CpuInfo {
 
 fn power_information() -> Vec<PROCESSOR_POWER_INFORMATION> {
     let count = logical_processor_count() as usize;
-    let mut info: Vec<PROCESSOR_POWER_INFORMATION> = Vec::with_capacity(count);
+    // Only the calling thread's processor group is filled in; the rest stays zero (not running).
+    let mut info = vec![PROCESSOR_POWER_INFORMATION::default(); count];
     let size = (count * size_of::<PROCESSOR_POWER_INFORMATION>()) as u32;
-    let status = unsafe { CallNtPowerInformation(ProcessorInformation, null(), 0, info.as_mut_ptr().cast(), size) };
+    // CallNtPowerInformation is a wrapper around this that lives in two more DLLs.
+    let status = unsafe { NtPowerInformation(ProcessorInformation, null(), 0, info.as_mut_ptr().cast(), size) };
     if status != 0 {
         return Vec::new();
     }
 
-    // SAFETY: on success the call filled one entry per logical processor.
-    unsafe { info.set_len(count) };
     info
 }
 
@@ -289,15 +316,14 @@ mod tests {
     fn utilization_and_speed_stay_in_range() {
         let mut sampler = CpuSampler::new();
         let mut cores = Vec::new();
-        assert_eq!(sampler.sample_total(), 0.0);
-        sampler.sample_cores(&mut cores);
+        assert_eq!(sampler.sample_cores(&mut cores), 0.0);
+        let _ = sampler.sample_total();
         let first_speed = sampler.speed_ghz();
         assert!(first_speed > 0.0);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let total = sampler.sample_total();
-        sampler.sample_cores(&mut cores);
-        assert!((0.0..=100.0).contains(&total));
-        assert_eq!(cores.len(), sampler.info().logical_processors.min(64) as usize);
+        let (system, total) = (sampler.sample_total(), sampler.sample_cores(&mut cores));
+        assert!((0.0..=100.0).contains(&total) && (system - total).abs() < 5.0, "{system} {total}");
+        assert_eq!(cores.len(), sampler.info().logical_processors as usize);
         assert!(cores.iter().all(|value| (0.0..=100.0).contains(value)));
         let speed = sampler.speed_ghz();
         assert!(speed > 0.2 && speed < 10.0, "{speed}");

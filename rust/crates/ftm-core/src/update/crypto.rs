@@ -5,7 +5,6 @@
 
 use std::ffi::c_void;
 use std::io::Read;
-use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Security::Cryptography::{
@@ -76,10 +75,9 @@ pub fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     hasher.finish()
 }
 
-pub fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+pub fn sha256_file(file: &mut std::fs::File) -> std::io::Result<[u8; 32]> {
     let unavailable = || std::io::Error::other("SHA-256 is unavailable");
     let mut hasher = Sha256::new().ok_or_else(unavailable)?;
-    let mut file = std::fs::File::open(path)?;
     let mut buffer = vec![0u8; 128 * 1024];
     loop {
         let read = file.read(&mut buffer)?;

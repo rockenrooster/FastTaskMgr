@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -120,7 +122,16 @@ pub struct Settings {
     pub table_sorts: BTreeMap<String, TableSort>,
     #[serde(deserialize_with = "null_as_default")]
     pub hidden_performance_items: Vec<String>,
+    /// Unix time of the last finished update check, and the newer version it found.
+    pub last_update_check: u64,
+    pub newer_version: Option<String>,
 }
+
+/// The file could not be read or parsed: keep it aside instead of replacing it with defaults.
+static KEEP_OLD: AtomicBool = AtomicBool::new(false);
+/// One writer of settings.json.tmp at a time; only the newest queued save is written.
+static WRITER: Mutex<()> = Mutex::new(());
+static QUEUED: AtomicU64 = AtomicU64::new(0);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -142,6 +153,8 @@ impl Default for Settings {
             window_maximized: false,
             table_sorts: BTreeMap::new(),
             hidden_performance_items: Vec::new(),
+            last_update_check: 0,
+            newer_version: None,
         }
     }
 }
@@ -159,14 +172,25 @@ impl Settings {
     /// run, the .NET app's settings.
     pub fn load() -> Settings {
         let path = file_path();
-        match fs::read_to_string(&path) {
+        let mut read = fs::read_to_string(&path);
+        for _ in 0..4 {
+            // 32: another program has the file open for a moment.
+            if !matches!(&read, Err(error) if error.raw_os_error() == Some(32)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            read = fs::read_to_string(&path);
+        }
+        match read {
             Ok(text) => Self::parse(&text).unwrap_or_else(|error| {
                 errlog::write("Settings load", &error);
+                KEEP_OLD.store(true, Ordering::Relaxed);
                 Settings::default()
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::import_from_dotnet().unwrap_or_default(),
             Err(error) => {
                 errlog::write("Settings load", &error.to_string());
+                KEEP_OLD.store(true, Ordering::Relaxed);
                 Settings::default()
             }
         }
@@ -216,14 +240,43 @@ impl Settings {
     /// Writes to a temporary file and swaps it in, so a crash or power loss mid-write cannot
     /// leave a truncated settings.json behind (which would reset every setting).
     pub fn save(&self) -> Result<()> {
+        QUEUED.fetch_add(1, Ordering::SeqCst); // anything still queued is older than this
+        Self::write(&self.to_json())
+    }
+
+    /// Saves on a worker thread: a click must not wait for the disk to flush.
+    pub fn save_later(&self) {
+        let json = self.to_json();
+        let turn = QUEUED.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = std::thread::Builder::new().name("settings".into()).spawn(move || {
+            let Ok(_writer) = WRITER.lock() else {
+                return;
+            };
+            if QUEUED.load(Ordering::SeqCst) == turn {
+                if let Err(error) = Self::write_locked(&json) {
+                    errlog::write("Settings save", &error.message);
+                }
+            }
+        });
+    }
+
+    fn write(json: &str) -> Result<()> {
+        let _writer = WRITER.lock();
+        Self::write_locked(json)
+    }
+
+    fn write_locked(json: &str) -> Result<()> {
         let directory = data_dir();
         fs::create_dir_all(&directory)?;
         let path = file_path();
         let temp = directory.join("settings.json.tmp");
         {
             let mut file = fs::File::create(&temp)?;
-            file.write_all(self.to_json().as_bytes())?;
+            file.write_all(json.as_bytes())?;
             file.sync_all()?;
+        }
+        if KEEP_OLD.swap(false, Ordering::Relaxed) {
+            let _ = fs::rename(&path, directory.join("settings.json.bad"));
         }
         fs::rename(&temp, &path)?;
         Ok(())

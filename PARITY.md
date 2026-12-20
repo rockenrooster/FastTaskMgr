@@ -37,10 +37,10 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | Memory total/available | Done | GlobalMemoryStatusEx | Direct OS values. |
 | Memory committed/cached/pools | Partial | GetPerformanceInfo | Commit, cache, and pools shown; compressed memory is not available. |
 | Memory speed/slots | Done | SMBIOS memory devices | Configured speed and populated slots. |
-| Disk performance pages | Done | IOCTL_DISK_PERFORMANCE + IOCTL_STORAGE_QUERY_PROPERTY + volume extents | Physical disks: active time, read/write throughput, drive letters, model, capacity/free for lettered volumes. DrivePool member disks group under their pool's tile. SSD temperature and remaining life come from the NVMe health log (ATA Device Statistics on SATA) on a background thread while the page is visible; hard drives are never polled. |
+| Disk performance pages | Done | IOCTL_DISK_PERFORMANCE + IOCTL_STORAGE_QUERY_PROPERTY + volume extents | Physical disks: active time, read/write throughput, drive letters, model, capacity/free for lettered volumes. DrivePool member disks group under their pool's tile; their folders are only listed when the volumes change. SSD temperature and remaining life come from the NVMe health log (ATA Device Statistics on SATA) on a background thread while the page is visible; hard drives are never polled. |
 | Network adapter pages | Partial | GetAdaptersAddresses + GetIfEntry2 + change notifications | Throughput, IPv4, link speed; exact Task Manager adapter details are not complete. |
 | GPU performance pages | Partial | PerfLib V2 "GPU Engine" counter set + D3DKMT segment statistics + D3DKMT adapter performance data | Utilization of the busiest engine type, dedicated and shared memory, temperature; one tile per system, not per adapter. |
-| Update speed | Done | App setting + one timer | Paused/low/normal/high. Holding Ctrl freezes updates while the window is in front. |
+| Update speed | Done | App setting + one timer | Paused/low/normal/high. Process pages pause while the window cannot be seen (minimized, another virtual desktop, display off); performance history goes on. Holding Ctrl freezes updates while the window is in front. |
 | Startup apps page | Done | Registry + startup folders + package manifests | HKCU Run, HKLM Run (64-bit and 32-bit), the user and common startup folders, and packaged app startup tasks, named after their program's file description. |
 | Startup enabled/disabled | Done | Explorer\StartupApproved; AppModel\SystemAppData StartupTaskState | Same values as Task Manager and Settings; all-users entries need elevation; policy-managed packaged tasks are read-only; entries disabled by older FastTaskMgr builds still show and can be re-enabled. |
 | Startup impact | Not possible yet | Local heuristic/history candidate | Exact Windows impact source is undocumented. |
@@ -51,10 +51,10 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | Description/company | Done | Version resource, read the way Explorer reads it, cached per path | Description and Company columns. |
 | Command line | Done | NtQueryInformationProcess(ProcessCommandLineInformation) | Cached per process; blank for protected/elevated targets. |
 | UAC virtualization | Not possible yet | Token APIs candidate | Not implemented. |
-| Priority | Done | Snapshot base priority / SetPriorityClass | Setting may need elevation. |
+| Priority | Done | Snapshot base priority / SetPriorityClass | Setting may need elevation; like affinity, it is only changed on the process that was listed, not on a later owner of its PID. |
 | Affinity | Done | Get/SetProcessAffinityMask | Affinity dialog with per-CPU check boxes; re-read every 5-10 seconds per process and right after a change. |
 | Handles/threads | Done | NtQuerySystemInformation snapshot | Per-process counts for every row. |
-| End process / End process tree | Done | OpenProcess + TerminateProcess, parent PID walk | Protected targets may deny access. |
+| End process / End process tree | Done | OpenProcess + TerminateProcess, parent PID walk | Protected targets may deny access. The tree includes processes started while the question was open. |
 | Analyze wait chain | Not possible yet | Wait Chain Traversal API candidate | Not implemented. |
 | Create dump file | Not possible yet | MiniDumpWriteDump candidate | Not implemented. |
 | Services page | Done | Service Control Manager APIs | Name, PID, description, status, display name, group. |

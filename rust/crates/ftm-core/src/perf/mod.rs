@@ -12,6 +12,8 @@ pub mod sensors;
 pub mod storage_health;
 
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 
@@ -77,6 +79,10 @@ pub struct GpuSample {
 
 #[derive(Debug, Clone)]
 pub struct PerfSample {
+    /// Taken so soon after the last one that its rates are the last one's: not for the history.
+    pub repeated: bool,
+    /// Which disks there are is still being read for the first time.
+    pub disks_pending: bool,
     pub cpu_percent: f64,
     pub cpu_core_percents: Vec<f32>,
     pub cpu_info: Arc<CpuInfo>,
@@ -109,6 +115,20 @@ impl PerfSample {
     }
 }
 
+/// The kernel's CPU times advance in steps of 15.6 ms, so rates over less time than this are
+/// noise.
+const MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How much of a sample anything will show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Detail {
+    /// The Performance page is not on screen: only what its graphs are drawn from is fresh. The
+    /// figures nothing else shows keep their last values; reading them is a third of the cost.
+    History,
+    #[default]
+    Full,
+}
+
 pub struct PerfSampler {
     cpu: cpu::CpuSampler,
     memory_spec: memory::MemorySpec,
@@ -116,6 +136,8 @@ pub struct PerfSampler {
     networks: net::NetSampler,
     gpu: gpu::GpuSampler,
     gpu_info: Option<gpu::GpuInfo>,
+    gpu_opening: Option<JoinHandle<(gpu::GpuSampler, Option<gpu::GpuInfo>)>>,
+    last: Option<(Instant, PerfSample)>,
 }
 
 impl Default for PerfSampler {
@@ -126,13 +148,23 @@ impl Default for PerfSampler {
 
 impl PerfSampler {
     pub fn new() -> Self {
+        // The first use of the performance counters costs about 10 ms in the system's library, as
+        // much as the rest of the first sample, so it runs beside it.
+        let open = || {
+            let mut gpu = gpu::GpuSampler::new();
+            gpu.open();
+            (gpu, gpu::read_gpu_info())
+        };
+        let gpu_opening = std::thread::Builder::new().name("gpu-open".into()).spawn(open).ok();
         Self {
             cpu: cpu::CpuSampler::new(),
             memory_spec: memory::read_memory_spec(),
             disks: disk::DiskSampler::new(),
             networks: net::NetSampler::new(),
             gpu: gpu::GpuSampler::new(),
-            gpu_info: gpu::read_gpu_info(),
+            gpu_info: if gpu_opening.is_none() { gpu::read_gpu_info() } else { None },
+            gpu_opening,
+            last: None,
         }
     }
 
@@ -140,57 +172,100 @@ impl PerfSampler {
         self.cpu.info()
     }
 
-    pub fn sample(&mut self) -> PerfSample {
-        let cpu_percent = self.cpu.sample_total();
+    pub fn sample(&mut self, detail: Detail) -> PerfSample {
+        let detailed = detail == Detail::Full || self.last.is_none();
+        let (at, mut sample) = match self.last.take() {
+            // A refresh on demand right after a timed one.
+            Some((at, last)) if at.elapsed() < MIN_INTERVAL => (at, PerfSample { repeated: true, ..last }),
+            last => (Instant::now(), self.measure(detailed, last.map(|(_, sample)| sample))),
+        };
+        if detailed {
+            self.add_details(&mut sample);
+        }
+        sample.uptime_ms = unsafe { GetTickCount64() };
+        self.last = Some((at, sample.clone()));
+        sample
+    }
+
+    /// Everything the graph history needs. The other figures are repeated from `last`.
+    fn measure(&mut self, detailed: bool, last: Option<PerfSample>) -> PerfSample {
         let mut cpu_core_percents = Vec::new();
-        self.cpu.sample_cores(&mut cpu_core_percents);
+        let cpu_percent = self.cpu.sample_cores(&mut cpu_core_percents);
         let cpu_speed_ghz = self.cpu.speed_ghz();
-        let counters = memory::sample();
+        let (total_memory_bytes, available_memory_bytes) = memory::sample_physical();
+        let disks = self.disks.sample(detailed);
+        let networks = self.networks.sample();
+        let mut gpus = self.sample_gpus();
+        if let (Some(gpu), Some(last)) = (gpus.first_mut(), last.as_ref().and_then(|last| last.gpus.first())) {
+            (gpu.dedicated_memory_bytes, gpu.shared_memory_bytes) = (last.dedicated_memory_bytes, last.shared_memory_bytes);
+        }
 
         PerfSample {
+            repeated: false,
+            disks_pending: self.disks.layout_pending(),
             cpu_percent,
             cpu_core_percents,
             cpu_info: Arc::clone(self.cpu.info()),
             cpu_speed_ghz,
-            total_memory_bytes: counters.total_bytes,
-            available_memory_bytes: counters.available_bytes,
-            commit_total_bytes: counters.commit_total_bytes,
-            commit_limit_bytes: counters.commit_limit_bytes,
-            system_cache_bytes: counters.system_cache_bytes,
-            memory_details: MemoryDetails {
-                paged_pool_bytes: counters.paged_pool_bytes,
-                non_paged_pool_bytes: counters.non_paged_pool_bytes,
-                compressed_bytes: None,
-                speed_mtps: self.memory_spec.speed_mtps,
-                slots_used: self.memory_spec.slots_used,
-                slots_total: self.memory_spec.slots_total,
-            },
-            process_count: counters.process_count,
-            thread_count: counters.thread_count,
-            handle_count: counters.handle_count,
-            uptime_ms: unsafe { GetTickCount64() },
-            disks: self.disks.sample(),
-            networks: self.networks.sample(),
-            gpus: self.sample_gpus(),
+            total_memory_bytes,
+            available_memory_bytes,
+            commit_total_bytes: last.as_ref().map_or(0, |last| last.commit_total_bytes),
+            commit_limit_bytes: last.as_ref().map_or(0, |last| last.commit_limit_bytes),
+            system_cache_bytes: last.as_ref().map_or(0, |last| last.system_cache_bytes),
+            memory_details: last.as_ref().map_or_else(MemoryDetails::default, |last| last.memory_details),
+            process_count: last.as_ref().map_or(0, |last| last.process_count),
+            thread_count: last.as_ref().map_or(0, |last| last.thread_count),
+            handle_count: last.as_ref().map_or(0, |last| last.handle_count),
+            uptime_ms: 0,
+            disks,
+            networks,
+            gpus,
+        }
+    }
+
+    /// The figures only the Performance page shows.
+    fn add_details(&mut self, sample: &mut PerfSample) {
+        let counters = memory::sample();
+        sample.total_memory_bytes = counters.total_bytes;
+        sample.available_memory_bytes = counters.available_bytes;
+        sample.commit_total_bytes = counters.commit_total_bytes;
+        sample.commit_limit_bytes = counters.commit_limit_bytes;
+        sample.system_cache_bytes = counters.system_cache_bytes;
+        sample.memory_details = MemoryDetails {
+            paged_pool_bytes: counters.paged_pool_bytes,
+            non_paged_pool_bytes: counters.non_paged_pool_bytes,
+            compressed_bytes: None,
+            speed_mtps: self.memory_spec.speed_mtps,
+            slots_used: self.memory_spec.slots_used,
+            slots_total: self.memory_spec.slots_total,
+        };
+        sample.process_count = counters.process_count;
+        sample.thread_count = counters.thread_count;
+        sample.handle_count = counters.handle_count;
+        if let Some(gpu) = sample.gpus.first_mut() {
+            (gpu.dedicated_memory_bytes, gpu.shared_memory_bytes) = self.gpu.memory();
         }
     }
 
     // One tile for the system, showing the busiest engine type, like the previous builds.
     fn sample_gpus(&mut self) -> Vec<GpuSample> {
+        if let Some(Ok((gpu, info))) = self.gpu_opening.take().map(JoinHandle::join) {
+            self.gpu = gpu;
+            self.gpu_info = info;
+        }
         let reading = self.gpu.sample();
         if reading.is_none() && self.gpu_info.is_none() {
             return Vec::new();
         }
 
-        let reading_or_default = reading.unwrap_or_default();
         vec![GpuSample {
             key: "gpu:0".into(),
             name: self.gpu_info.as_ref().map_or_else(|| "GPU 0".to_string(), |info| info.name.clone()),
             description: if reading.is_some() { "Windows GPU counters".into() } else { "Adapter info only".into() },
-            utilization_percent: reading_or_default.busiest_percent,
-            dedicated_memory_bytes: reading_or_default.dedicated_bytes,
+            utilization_percent: reading.map_or(0.0, |reading| reading.busiest_percent),
+            dedicated_memory_bytes: 0,
             dedicated_memory_total_bytes: self.gpu_info.as_ref().map_or(0, |info| info.dedicated_memory_total_bytes),
-            shared_memory_bytes: reading_or_default.shared_bytes,
+            shared_memory_bytes: 0,
         }]
     }
 }
@@ -203,9 +278,9 @@ mod tests {
     fn a_full_sample_is_coherent_and_feeds_history() {
         let mut sampler = PerfSampler::new();
         let mut history = History::new();
-        history.record(&sampler.sample());
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let sample = sampler.sample();
+        history.record(&sampler.sample(Detail::Full));
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        let sample = sampler.sample(Detail::Full);
         history.record(&sample);
 
         assert!(sample.total_memory_bytes > 0);
@@ -219,5 +294,20 @@ mod tests {
             assert_eq!(history.series(&disk.key).map(Series::len), Some(2), "{}", disk.key);
         }
         assert!(history.series("no-such-series").is_none());
+
+        // Without the Performance page the graphs stay current; its other figures are repeated.
+        std::thread::sleep(std::time::Duration::from_millis(260));
+        let cheap = sampler.sample(Detail::History);
+        assert!(!cheap.repeated);
+        history.record(&cheap);
+        assert_eq!(history.series("cpu").map(Series::len), Some(3));
+        assert_eq!((cheap.handle_count, cheap.commit_total_bytes), (sample.handle_count, sample.commit_total_bytes));
+        assert_eq!(cheap.gpus.first().map(|gpu| gpu.dedicated_memory_bytes), sample.gpus.first().map(|gpu| gpu.dedicated_memory_bytes));
+        assert_eq!((cheap.disks.len(), cheap.networks.len(), cheap.cpu_core_percents.len()), (sample.disks.len(), sample.networks.len(), sample.cpu_core_percents.len()));
+
+        // A refresh right after it has no time to measure rates over, but gets the other figures.
+        let refresh = sampler.sample(Detail::Full);
+        assert!(refresh.repeated && refresh.cpu_percent == cheap.cpu_percent && refresh.cpu_core_percents == cheap.cpu_core_percents);
+        assert!(refresh.process_count > 0 && refresh.memory_details.slots_total == sample.memory_details.slots_total);
     }
 }

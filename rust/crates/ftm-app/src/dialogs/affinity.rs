@@ -25,6 +25,7 @@ const PER_COLUMN: usize = 16;
 
 struct Dialog {
     pid: u32,
+    create_time: i64,
     all: Cell<HWND>,
     cpus: Vec<(u32, Cell<HWND>)>,
     done: Cell<bool>,
@@ -43,7 +44,7 @@ impl Dialog {
             message_box(hwnd, "Select at least one processor.", "Processor affinity", MB_OK | MB_ICONWARNING);
             return;
         }
-        match actions::set_affinity(self.pid, mask) {
+        match actions::set_affinity(self.pid, self.create_time, mask) {
             Ok(()) => {
                 self.applied.set(true);
                 self.done.set(true);
@@ -95,7 +96,7 @@ impl WindowProc for Dialog {
 }
 
 /// Shows the dialog for a process; returns true when a new affinity was applied.
-pub fn show(owner: HWND, pid: u32, name: &str) -> bool {
+pub fn show(owner: HWND, pid: u32, create_time: i64, name: &str) -> bool {
     let Some((process_mask, system_mask)) = actions::query_affinity_masks(pid).filter(|(_, system)| *system != 0) else {
         message_box(owner, "Could not read the processor affinity. Access may be denied.", "Processor affinity", MB_OK | MB_ICONERROR);
         return false;
@@ -105,6 +106,7 @@ pub fn show(owner: HWND, pid: u32, name: &str) -> bool {
     let cpus: Vec<u32> = (0..64).filter(|cpu| system_mask & (1 << cpu) != 0).collect();
     let dialog = Rc::new(Dialog {
         pid,
+        create_time,
         all: Cell::new(std::ptr::null_mut()),
         cpus: cpus.iter().map(|cpu| (*cpu, Cell::new(std::ptr::null_mut()))).collect(),
         done: Cell::new(false),

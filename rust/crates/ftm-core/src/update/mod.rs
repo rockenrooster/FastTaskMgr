@@ -20,10 +20,13 @@ pub mod http;
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use crate::settings::data_dir;
 use crate::win::shell::shell_execute;
@@ -40,6 +43,10 @@ const MANIFEST_ASSET_NAME: &str = "FastTaskMgrRust-Setup.exe.manifest.json";
 const MANIFEST_SIGNATURE_ASSET_NAME: &str = "FastTaskMgrRust-Setup.exe.manifest.sig";
 const INSTALLER_ARGUMENTS: &str = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS";
 const SMALL_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// A check that has not answered by now is given up, so another one can be started (a server
+/// that sends its headers byte by byte is not caught by any WinHTTP timeout).
+const CHECK_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// The key release manifests are signed with. The private half exists only in CI.
 pub const PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----
@@ -412,9 +419,15 @@ fn looks_like_timestamp(text: &str) -> bool {
     }
 }
 
+impl State {
+    fn is_checking(&self) -> bool {
+        self.checking.is_some_and(|since| since.elapsed() < CHECK_LIMIT)
+    }
+}
+
 #[derive(Default)]
 struct State {
-    checking: bool,
+    checking: Option<Instant>,
     downloading: bool,
     download_progress: f64,
     last_result: Option<Arc<UpdateCheckResult>>,
@@ -451,7 +464,7 @@ impl UpdateService {
     }
 
     pub fn is_checking(&self) -> bool {
-        self.state.lock().is_ok_and(|state| state.checking)
+        self.state.lock().is_ok_and(|state| state.is_checking())
     }
 
     pub fn is_downloading(&self) -> bool {
@@ -488,12 +501,13 @@ impl UpdateService {
     /// Checks GitHub for the latest release. Only one check runs at a time: a second call
     /// while one is in flight returns `None` and the first one's result arrives as usual.
     pub fn check(&self) -> Option<Arc<UpdateCheckResult>> {
+        let mine = Some(Instant::now());
         {
             let mut state = self.state.lock().ok()?;
-            if state.checking {
+            if state.is_checking() {
                 return None;
             }
-            state.checking = true;
+            state.checking = mine;
         }
         self.notify();
 
@@ -502,8 +516,11 @@ impl UpdateService {
             Err(error) => UpdateCheckResult::error(self.current_version, format!("Update check failed: {}", error.message)),
         });
         self.update_state(|state| {
-            state.checking = false;
-            state.last_result = Some(Arc::clone(&result));
+            // Not when this one was given up and another check has taken over.
+            if state.checking == mine {
+                state.checking = None;
+                state.last_result = Some(Arc::clone(&result));
+            }
         });
         Some(result)
     }
@@ -565,6 +582,7 @@ impl UpdateService {
             let status = client.get(
                 url,
                 None,
+                DOWNLOAD_LIMIT,
                 &mut |head| {
                     if !(200..300).contains(&head.status) {
                         return Err(Error::msg(format!("The download server answered with status {}.", head.status)));
@@ -631,19 +649,24 @@ impl UpdateService {
             return Err(Error::msg("Downloaded update file was not found."));
         }
         let result = self.last_result().ok_or_else(|| Error::msg("Check for updates before installing."))?;
-        validate_downloaded_file(setup_path, &result)?;
-        shell_execute(&setup_path.to_string_lossy(), Some(INSTALLER_ARGUMENTS), None)
+        // The folder is writable without elevation. Held open like this, the file that was
+        // checked cannot be replaced before it runs.
+        let mut file = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(setup_path)?;
+        validate_downloaded_file(&mut file, &result)?;
+        // Elevated from here: the installer would otherwise ask after it has started, when the
+        // app has already closed, and a refused prompt would leave neither app nor update.
+        shell_execute(&setup_path.to_string_lossy(), Some(INSTALLER_ARGUMENTS), Some("runas"))
     }
 }
 
-fn validate_downloaded_file(path: &Path, result: &UpdateCheckResult) -> Result<()> {
+fn validate_downloaded_file(file: &mut fs::File, result: &UpdateCheckResult) -> Result<()> {
     let Some(expected_hash) = result.asset_sha256.as_deref().filter(|hash| !hash.trim().is_empty() && result.asset_size_bytes > 0) else {
         return Err(Error::msg("Update metadata is incomplete."));
     };
-    if fs::metadata(path)?.len() != result.asset_size_bytes as u64 {
+    if file.metadata()?.len() != result.asset_size_bytes as u64 {
         return Err(Error::msg("Downloaded update size does not match the signed manifest."));
     }
-    let hash = crypto::hex(&crypto::sha256_file(path)?);
+    let hash = crypto::hex(&crypto::sha256_file(file)?);
     if !hash.eq_ignore_ascii_case(expected_hash.trim()) {
         return Err(Error::msg("Downloaded update hash does not match the signed manifest."));
     }
@@ -960,15 +983,15 @@ mod tests {
         let mut result = UpdateCheckResult::error(Version::default(), String::new());
         result.asset_size_bytes = 15;
         result.asset_sha256 = Some(hash.to_uppercase());
-        assert!(validate_downloaded_file(&path, &result).is_ok());
+        assert!(validate_downloaded_file(&mut fs::File::open(&path).expect("open"), &result).is_ok());
 
         result.asset_size_bytes = 16;
-        assert_eq!(validate_downloaded_file(&path, &result).expect_err("size").message, "Downloaded update size does not match the signed manifest.");
+        assert_eq!(validate_downloaded_file(&mut fs::File::open(&path).expect("open"), &result).expect_err("size").message, "Downloaded update size does not match the signed manifest.");
         result.asset_size_bytes = 15;
         result.asset_sha256 = Some(SHA.into());
-        assert_eq!(validate_downloaded_file(&path, &result).expect_err("hash").message, "Downloaded update hash does not match the signed manifest.");
+        assert_eq!(validate_downloaded_file(&mut fs::File::open(&path).expect("open"), &result).expect_err("hash").message, "Downloaded update hash does not match the signed manifest.");
         result.asset_sha256 = None;
-        assert_eq!(validate_downloaded_file(&path, &result).expect_err("metadata").message, "Update metadata is incomplete.");
+        assert_eq!(validate_downloaded_file(&mut fs::File::open(&path).expect("open"), &result).expect_err("metadata").message, "Update metadata is incomplete.");
         let _ = fs::remove_dir_all(&directory);
     }
 

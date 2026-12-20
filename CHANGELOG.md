@@ -6,6 +6,34 @@ All notable changes to FastTaskMgr are documented here.
 
 ### Changed
 - FastTaskMgr Rust replaces the .NET FastTaskMgr as the app released here: it is built from `master`, and its newest release is the repository's latest release. Release tags stay `rust-v…` and the downloads keep their names. The .NET app is no longer released: 0.1.0.47 is its last version, and it does not install FastTaskMgr Rust releases, so install FastTaskMgr Rust to keep getting updates.
+- The Performance page uses a third less CPU in a small window and half as much in a large one, and its memory no longer grows with the window: 3 MB instead of 15 MB at 2560x1400.
+- Tables redraw only the cells that changed. Refreshing Processes and Details takes the window's thread a fifth of the time when sorted by a steady column such as Name, and about a third less when sorted by CPU.
+- The window appears with its data sooner: on a fast PC after 36 ms instead of 64 ms on Processes, 35 instead of 53 ms on Performance, and 43 instead of 108 ms on Details.
+- While another page is open or the window is hidden, the Performance page's graphs are kept current for a quarter to a third less CPU, and process sampling also pauses while the window is on another virtual desktop or the display is off.
+- A drive, network path or driver that stops answering no longer freezes the whole app: only the figures that depend on it stop, and the page title says "not updating".
+- Updates are looked for once a day instead of at every start. Each check loads network libraries that stay in memory (2 to 3 MB).
+
+### Fixed
+- Clicking a row in a list sorted by a changing column (CPU, for example) could make the whole list jump to wherever the row had moved.
+- Shift+click and Shift+arrow selected from a stale row after the list had re-sorted, so the wrong processes could be ended.
+- End process tree also ends processes started while its question was open, and never FastTaskMgr itself.
+- New processes show their CPU and disk use in their first second instead of 0.0%, and a refresh right after another one no longer shows made-up spikes.
+- After a page was away or the window was hidden, process figures are current within a third of a second instead of showing averages over the whole break.
+- Sorting a table while process details were still being filled in could close the app.
+- A folder with a non-English name on a disk of a StableBit DrivePool pool could close the app at every start.
+- With "Always start as admin", the elevated copy could exit at once when the first one had not finished closing, and starting the app again while it was closing could leave none running.
+- The window's position and last page are saved when Windows shuts down or signs out.
+- Disks no longer show 100% active time for a moment after the PC wakes up.
+- FastTaskMgr no longer lists the folders of every DrivePool member disk each minute, which updated their last-access times.
+- Services refresh by themselves until a starting or stopping service has settled, and Restart gives a slow service two minutes to stop instead of leaving it stopped after ten seconds.
+- The sidebar of the Performance page keeps its width when the window is minimized, and tables keep their sideways position when it is maximized and restored.
+- The notification area icon of a copy running as administrator comes back after Explorer restarts, and the window is never hidden without one.
+- Declining the administrator prompt of an update leaves the app open and says so.
+- A settings file that cannot be read is kept as `settings.json.bad` instead of being replaced by the defaults.
+- Uninstalling closes a running copy first.
+
+### Security
+- Windows' own libraries are only loaded from System32. A DLL with the right name in the app's folder (a Downloads folder, say) was loaded and run with the app's rights, as administrator if the app was.
 
 ## 0.2.0.4 - 2026-12-06
 

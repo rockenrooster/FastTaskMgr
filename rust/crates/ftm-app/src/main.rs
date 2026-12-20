@@ -17,27 +17,36 @@ mod window;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories};
 use windows_sys::Win32::UI::Controls::{ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, HICON, IMAGE_ICON, IsDialogMessageW, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, SM_CXICON,
     SM_CXSMICON, TranslateMessage,
 };
+use windows_sys::core::PCWSTR;
+use windows_sys::w;
 
 use ftm_core::settings::Settings;
 use ftm_core::{PRODUCT_NAME, errlog};
+use ftm_core::perf::Detail;
 use ftm_core::update::Version;
 use ftm_core::win::{shell, to_wide};
 
-use crate::app::{App, WM_APP_SENSORS, WM_APP_UPDATES};
+use crate::app::{App, WM_APP_SAMPLED, WM_APP_SENSORS, WM_APP_UPDATES};
 use crate::instance::{InstanceGuard, MAIN_CLASS};
 use crate::pages::PageKind;
-use crate::sampler::Sampler;
+use crate::sampler::{SampleRequest, Sampler};
 use crate::ui::theme::{self, Metrics, Theme};
 use crate::ui::win::{PANEL_CLASS, instance as module_instance, register_class};
 use crate::window::MainWindow;
 
 fn main() {
+    // Every library this app uses is part of Windows. Never look for one beside the exe, which
+    // may run elevated from a Downloads folder. (Libraries loaded before main are covered by
+    // /DEPENDENTLOADFLAG, see build.rs.)
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg.eq_ignore_ascii_case("--self-check")) {
         std::process::exit(self_check());
@@ -54,6 +63,7 @@ fn main() {
 /// open this copy, give them back to Windows, or they would point at a missing file.
 fn uninstall() -> i32 {
     let exe_path = std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+    instance::close_running(&exe_path, std::time::Duration::from_secs(10));
     match integration::set_task_manager_replacement(&exe_path, false) {
         Ok(()) => 0,
         Err(error) => {
@@ -80,29 +90,30 @@ fn install_panic_hook() {
         let message = info.to_string();
         errlog::write("Panic", &message);
         let text = format!("{PRODUCT_NAME} hit an unexpected error and has to close.\n\n{message}\n\nDetails: {}", errlog::file_path().display());
-        unsafe { MessageBoxW(null_mut(), to_wide(&text).as_ptr(), to_wide(PRODUCT_NAME).as_ptr(), MB_OK | MB_ICONERROR) };
+        // On a thread of its own: the box dispatches messages, and handlers run by the thread that
+        // panicked would find state still borrowed, panic again and abort before anyone read it.
+        let shown = std::thread::Builder::new().spawn(move || {
+            unsafe { MessageBoxW(null_mut(), to_wide(&text).as_ptr(), to_wide(PRODUCT_NAME).as_ptr(), MB_OK | MB_ICONERROR) };
+        });
+        if let Ok(shown) = shown {
+            let _ = shown.join();
+        }
     }));
 }
 
 fn run(args: &[String]) -> i32 {
     let Some(guard) = InstanceGuard::acquire() else {
-        instance::activate_existing();
         return 0;
     };
 
+    warm_up();
+
     let settings = Settings::load();
-    let is_admin = shell::is_administrator();
-    if settings.always_start_as_admin && !is_admin {
-        // Free the slot first: the elevated copy can reach its own check before this one exits.
-        guard.release();
-        if relaunch_elevated(args) {
-            return 0;
-        }
-        // Elevation was declined: carry on unelevated, unless another copy took the slot.
-        if !guard.reacquire() {
-            instance::activate_existing();
-            return 0;
-        }
+    // The slot stays taken while the question is on screen, so starting the app again does not ask
+    // a second time. The elevated copy waits for this one to be gone. When elevation is declined,
+    // carry on without.
+    if settings.always_start_as_admin && !shell::is_administrator() && relaunch_elevated(args) {
+        return 0;
     }
 
     // The first snapshot is taken on the sampler thread while the window is being built.
@@ -113,8 +124,12 @@ fn run(args: &[String]) -> i32 {
         .and_then(PageKind::from_name)
         .or_else(|| PageKind::from_name(&settings.default_page))
         .unwrap_or(PageKind::Processes);
-    let sampler = Sampler::start();
-    sampler.send(window::first_request(start_page));
+    let sampler = Sampler::start("processes");
+    if let Some(request) = window::first_request(start_page) {
+        sampler.send(request);
+    }
+    let perf_sampler = Sampler::start("performance");
+    perf_sampler.send(SampleRequest { perf: Some(Detail::Full), ..SampleRequest::default() });
 
     let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
     unsafe { InitCommonControlsEx(&controls) };
@@ -130,16 +145,18 @@ fn run(args: &[String]) -> i32 {
     let metrics = Metrics::create(dpi);
     let version = Version::parse(env!("FTM_VERSION")).unwrap_or_default();
     let exe_path = std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
-    let app = App::new(version, exe_path, is_admin, settings, theme, metrics, sampler).install();
+    let app = App::new(version, exe_path, settings, theme, metrics, sampler, perf_sampler).install();
 
     let window = MainWindow::create(small_icon);
     let _ = app.window.set(window.clone());
     let main = window.hwnd() as usize;
     app.sampler.set_target(window.hwnd());
+    app.perf_sampler.set_target(window.hwnd());
+    // Samples that were ready before the window could not be announced.
+    post(main, WM_APP_SAMPLED);
     app.sensors.set_update_callback(move || post(main, WM_APP_SENSORS));
     app.updates.set_status_callback(move || post(main, WM_APP_UPDATES));
 
-    window.take_first_sample();
     window.start(start_page);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -156,7 +173,23 @@ fn run(args: &[String]) -> i32 {
         }
     }
     drop(guard);
+    app::finish_service_actions();
     0
+}
+
+/// Creating, focusing and painting the first window makes Windows load these libraries and set
+/// up text layout, one after the other on the UI thread. Doing it once on a helper thread
+/// overlaps it with the rest of the start. It is only a head start: whatever this Windows
+/// version does not have or need changes nothing.
+fn warm_up() {
+    const LIBRARIES: [PCWSTR; 7] =
+        [w!("msctf.dll"), w!("textshaping.dll"), w!("shlwapi.dll"), w!("shcore.dll"), w!("kernel.appcore.dll"), w!("oleaut32.dll"), w!("textinputframework.dll")];
+    let _ = std::thread::Builder::new().name("warm-up".into()).spawn(|| {
+        for library in LIBRARIES {
+            unsafe { LoadLibraryExW(library, null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        }
+        theme::warm_up_text();
+    });
 }
 
 fn post(hwnd: usize, message: u32) {

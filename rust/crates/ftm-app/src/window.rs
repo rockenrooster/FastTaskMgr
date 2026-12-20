@@ -1,6 +1,7 @@
 //! The main window: navigation on the left, the page title and search box on top, the
-//! current page below. It also drives sampling: one timer, at most one request in flight,
-//! and process sampling only while a page that shows processes is on screen.
+//! current page below. It also drives sampling: one timer, at most one request in flight for
+//! each sampling thread, and process sampling only while a page that shows processes is on
+//! screen.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -11,21 +12,28 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows_sys::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETMARGINS};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_F, VK_F5};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, DestroyWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GetForegroundWindow, GetWindowRect,
+    DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, PBT_POWERSETTINGCHANGE, WINEVENT_OUTOFCONTEXT, WM_POWERBROADCAST, CW_USEDEFAULT, DestroyWindow, ENDSESSION_CLOSEAPP, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GetForegroundWindow, GetWindowRect,
     HICON, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, KillTimer, MINMAXINFO, MSG, PostQuitMessage, RegisterWindowMessageW,
     SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_SYSKEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_SYSKEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
     UIS_SET, UISF_HIDEACCEL, UISF_HIDEFOCUS, WM_CHANGEUISTATE, WM_SYSCOLORCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
+use windows_sys::core::GUID;
 use windows_sys::w;
 
+use ftm_core::perf::Detail;
 use ftm_core::proc::{ProcRow, SampleOptions};
 use ftm_core::settings::UNSET_POSITION;
+use ftm_core::update::Version;
 use ftm_core::win::{from_wide_ptr, to_wide};
 
 use crate::app::{WM_APP_SAMPLED, WM_APP_SENSORS, WM_APP_TASK, WM_APP_TRAY, WM_APP_UPDATES, app, drain_tasks};
@@ -35,17 +43,30 @@ use crate::sampler::{SampleRequest, SampleResult};
 use crate::tray;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::Menu;
-use crate::ui::paint::{paint_buffered, release_buffer};
+use crate::ui::paint::{paint_buffered, release_buffer, release_idle_buffer};
 use crate::ui::theme::{self, ControlStyle, Metrics, Theme, style_control, style_frame};
 use crate::ui::win::{self, WindowProc, client_size, create_control, hiword, invalidate, loword, move_window, rect, send, set_font};
 use crate::{dev, pages};
 
 const TIMER_TICK: usize = 1;
 const TIMER_UPDATE_CHECK: usize = 2;
+const TIMER_SETTLE: usize = 3;
 const ID_NAV_BASE: i32 = 1000;
 const ID_SEARCH: i32 = 900;
 const MENU_RESTORE: u32 = 1;
 const MENU_EXIT: u32 = 2;
+
+/// Whether this session's display is off, on or dimmed (0, 1, 2).
+const GUID_SESSION_DISPLAY_STATUS: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
+
+/// The longest a page switch waits for fresh rows, and when the title says they are not coming.
+const SAMPLE_WAIT: Duration = Duration::from_millis(300);
+const PERF_WAIT: Duration = Duration::from_millis(100);
+const STALL: Duration = Duration::from_secs(3);
+/// Between the first rows after a break and the ones that have real rates (the sampler wants a
+/// quarter of a second between measurements).
+const SETTLE_MS: u32 = 300;
+const DISKS_PENDING_MS: u32 = 1000;
 
 /// Sizes at 100%.
 const NAV_WIDTH: i32 = 180;
@@ -62,14 +83,26 @@ pub struct MainWindow {
     pages: RefCell<Vec<Option<Rc<dyn Page>>>>,
     current: Cell<Option<PageKind>>,
     suspended: Cell<bool>,
+    display_off: Cell<bool>,
     /// Restored-state bounds in screen coordinates, for saving.
     normal_bounds: Cell<RECT>,
     /// Whether the window was maximized before it was minimized.
     restore_maximized: Cell<bool>,
-    in_flight: Cell<bool>,
+    /// When the process request in flight was sent.
+    in_flight: Cell<Option<Instant>>,
+    /// The same for the performance thread.
+    perf_in_flight: Cell<Option<Instant>>,
     pending: Cell<bool>,
+    /// The process thread keeps a snapshot buffer (a megabyte or more) for the next request.
+    buffer_held: Cell<bool>,
+    /// The page's figures have not arrived for a while; the title says so.
+    stalled: Cell<bool>,
     paths_warm: Cell<bool>,
     details_warm: Cell<bool>,
+    /// The sampler has been asked to fill in the Details facts.
+    details_requested: Cell<bool>,
+    /// A page is about to be shown, which brings it up to date: no need to tell it of results.
+    opening: Cell<bool>,
     rows_time: Cell<Option<Instant>>,
     spare_rows: RefCell<Vec<ProcRow>>,
     affinity_pending: RefCell<Vec<u32>>,
@@ -92,12 +125,18 @@ impl MainWindow {
             pages: RefCell::new(vec![None, None, None, None, None, None, None]),
             current: Cell::new(None),
             suspended: Cell::new(false),
+            display_off: Cell::new(false),
             normal_bounds: Cell::new(rect(0, 0, 0, 0)),
             restore_maximized: Cell::new(false),
-            in_flight: Cell::new(false),
+            in_flight: Cell::new(None),
+            perf_in_flight: Cell::new(None),
             pending: Cell::new(false),
+            buffer_held: Cell::new(false),
+            stalled: Cell::new(false),
             paths_warm: Cell::new(false),
             details_warm: Cell::new(false),
+            details_requested: Cell::new(false),
+            opening: Cell::new(false),
             rows_time: Cell::new(None),
             spare_rows: RefCell::new(Vec::new()),
             affinity_pending: RefCell::new(Vec::new()),
@@ -114,6 +153,8 @@ impl MainWindow {
         let hwnd = win::create(class.as_ptr(), &instance::window_title(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, bounds, std::ptr::null_mut(), window.clone());
         window.hwnd.set(hwnd);
         instance::allow_activation(hwnd);
+        // Explorer runs unelevated: an elevated copy would never hear that it restarted.
+        instance::allow_message(hwnd, window.taskbar_created);
 
         // The window can land on a monitor with another scale than the system's.
         let dpi = dev::dpi_override().unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) });
@@ -147,6 +188,7 @@ impl MainWindow {
 
     /// Builds the start page, puts its first data in, and shows the window.
     pub fn start(&self, kind: PageKind) {
+        self.expect_first_samples(kind);
         self.layout();
         self.show_page(kind);
         let maximized = app().settings.borrow().window_maximized;
@@ -156,7 +198,9 @@ impl MainWindow {
             RedrawWindow(self.hwnd(), std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
         }
         dev::first_frame();
+        self.watch_visibility();
         self.update_timer();
+        self.update_marker();
         // A quiet check for updates once the window is up. Not in a development instance: it is
         // never updated, and each check spends GitHub's hourly allowance of requests, which is
         // shared with the installed copies on this machine.
@@ -191,6 +235,7 @@ impl MainWindow {
     }
 
     pub fn show_page(&self, kind: PageKind) {
+        let starting = self.current.get().is_none(); // its first sample was already waited for
         let page = self.page(kind);
         if let Some(previous) = self.current_page() {
             if previous.kind() != kind {
@@ -206,15 +251,28 @@ impl MainWindow {
         }
         self.layout();
         win::set_text(self.search.get(), "");
+        self.update_stalled();
         invalidate(self.hwnd());
 
         // Rows older than a tick would show processes that have exited, so get fresh ones
         // first; a page that shows process details also starts filling those in.
+        self.opening.set(true);
         let needs = page.needs();
-        let details_missing = needs.procs.is_some_and(|options| options.details) && !self.details_warm.get();
-        if needs.procs.is_some() && (!self.rows_fresh() || details_missing || needs.sessions) {
-            self.sample_blocking();
+        let details_missing = needs.procs.is_some_and(|options| options.details) && !self.details_requested.get();
+        if starting {
+            // Requested at startup and measured while the page was being built.
+            self.take_first_sample(kind);
+        } else if needs.procs.is_some() && (!self.rows_fresh() || details_missing || needs.sessions) {
+            if waited_longer_than(&self.in_flight, SAMPLE_WAIT) {
+                self.tick(true); // already late: waiting again would only freeze the window
+            } else {
+                self.sample_blocking();
+            }
         }
+        if kind == PageKind::Performance && !starting && !waited_longer_than(&self.perf_in_flight, PERF_WAIT) {
+            self.perf_blocking();
+        }
+        self.opening.set(false);
         win::show(page.hwnd(), true);
         page.set_suspended(self.suspended.get());
         page.activate();
@@ -258,12 +316,22 @@ impl MainWindow {
         if !forced && unsafe { GetForegroundWindow() } == hwnd && win::ctrl_down() {
             return;
         }
-        if self.in_flight.get() {
+        // One request at a time for each thread.
+        let shown = self.current.get() == Some(PageKind::Performance) && !self.suspended.get();
+        self.request_perf(if shown { Detail::Full } else { Detail::History });
+        self.update_stalled();
+        if self.in_flight.get().is_some() {
             self.pending.set(self.pending.get() || forced);
             return;
         }
 
         let needs = if self.suspended.get() { Needs::default() } else { self.current_page().map(|page| page.needs()).unwrap_or_default() };
+        if needs == Needs::default() {
+            if self.buffer_held.replace(false) {
+                app().sampler.send(SampleRequest::default()); // gives it back; not answered
+            }
+            return;
+        }
         let mut resolve_after = None;
         let procs = needs.procs.map(|options| {
             let mut options = options;
@@ -279,28 +347,71 @@ impl MainWindow {
             options
         });
         let request = SampleRequest {
-            perf: true,
+            perf: None,
             procs,
             sessions: needs.sessions,
             resolve_after,
             rows: std::mem::take(&mut *self.spare_rows.borrow_mut()),
             invalidate_affinity: std::mem::take(&mut *self.affinity_pending.borrow_mut()),
         };
+        if resolve_after == Some(true) {
+            self.details_requested.set(true);
+        }
         if app().sampler.send(request) {
-            self.in_flight.set(true);
+            self.in_flight.set(Some(Instant::now()));
+            self.buffer_held.set(true);
+        }
+    }
+
+    fn request_perf(&self, detail: Detail) {
+        if self.perf_in_flight.get().is_none() && app().perf_sampler.send(SampleRequest { perf: Some(detail), ..SampleRequest::default() }) {
+            self.perf_in_flight.set(Some(Instant::now()));
+        }
+    }
+
+    /// Gets a full performance sample before the Performance page is shown: those taken for
+    /// other pages repeat the figures only this page has. A sample takes a millisecond or two.
+    fn perf_blocking(&self) {
+        let deadline = Instant::now() + PERF_WAIT;
+        let wait = |window: &MainWindow| {
+            while window.perf_in_flight.get().is_some() {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                match app().perf_sampler.receive_timeout(remaining) {
+                    Some(result) => window.handle_result(result),
+                    None => return,
+                }
+            }
+        };
+        wait(self);
+        self.request_perf(Detail::Full);
+        wait(self);
+    }
+
+    /// Says in the title when the thread behind the current page has stopped answering.
+    fn update_stalled(&self) {
+        let source = match self.current_page() {
+            Some(page) if page.needs().procs.is_some() => Some(&self.in_flight),
+            Some(page) if page.kind() == PageKind::Performance => Some(&self.perf_in_flight),
+            _ => None,
+        };
+        let stalled = source.is_some_and(|since| waited_longer_than(since, STALL));
+        if self.stalled.replace(stalled) != stalled {
+            invalidate(self.hwnd());
         }
     }
 
     /// Waits (briefly) for a sample with the current page's data, without the message loop.
     fn sample_blocking(&self) {
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now() + SAMPLE_WAIT;
         let wait = |window: &MainWindow| {
-            while window.in_flight.get() {
+            while window.in_flight.get().is_some() {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return;
                 };
                 match app().sampler.receive_timeout(remaining) {
-                    Some(result) => window.handle_result(result, false),
+                    Some(result) => window.handle_result(result),
                     None => return,
                 }
             }
@@ -310,21 +421,36 @@ impl MainWindow {
         wait(self);
     }
 
-    /// Takes one sample synchronously for the first frame (the request was sent at startup).
-    pub fn take_first_sample(&self) {
-        self.in_flight.set(true);
-        if let Some(result) = app().sampler.receive_timeout(Duration::from_millis(250)) {
-            self.handle_result(result, false);
+    /// Notes which samples were requested before the window existed.
+    fn expect_first_samples(&self, kind: PageKind) {
+        self.perf_in_flight.set(Some(Instant::now()));
+        if first_request(kind).is_some() {
+            self.in_flight.set(Some(Instant::now()));
+            self.buffer_held.set(true);
+            self.details_requested.set(kind == PageKind::Details);
+        }
+    }
+
+    /// Takes the sample the first frame shows, waiting (briefly) if it is not ready yet. Pages
+    /// that show none of it do not wait.
+    fn take_first_sample(&self, kind: PageKind) {
+        let source = match kind {
+            PageKind::Performance => &app().perf_sampler,
+            _ if self.in_flight.get().is_some() => &app().sampler,
+            _ => return,
+        };
+        if let Some(result) = source.receive_timeout(Duration::from_millis(250)) {
+            self.handle_result(result);
         }
     }
 
     fn on_sampled(&self) {
-        while let Some(result) = app().sampler.try_receive() {
-            self.handle_result(result, true);
+        while let Some(result) = app().perf_sampler.try_receive().or_else(|| app().sampler.try_receive()) {
+            self.handle_result(result);
         }
     }
 
-    fn handle_result(&self, result: SampleResult, notify: bool) {
+    fn handle_result(&self, result: SampleResult) {
         let app = app();
         if let Some(details) = result.resolved {
             self.paths_warm.set(true);
@@ -337,28 +463,43 @@ impl MainWindow {
             return;
         }
 
-        self.in_flight.set(false);
         if let Some(perf) = result.perf {
-            app.history.borrow_mut().record(&perf);
+            self.perf_in_flight.set(None);
+            self.update_stalled();
+            if !perf.repeated {
+                app.history.borrow_mut().record(&perf);
+            }
+            if perf.disks_pending && !self.suspended.get() {
+                // Their layout is still being read (a drive is waking up, say), and with updates
+                // paused nothing else would ask again.
+                unsafe { SetTimer(self.hwnd(), TIMER_SETTLE, DISKS_PENDING_MS, None) };
+            }
             *app.perf.borrow_mut() = Some(Rc::new(perf));
+            if let Some(page) = self.current_page().filter(|_| !self.opening.get()) {
+                page.changed(Change::Perf);
+            }
+            return;
         }
+
+        self.in_flight.set(None);
+        self.update_stalled();
         if let Some(sessions) = result.sessions {
             *app.sessions.borrow_mut() = Rc::new(sessions);
         }
         let mut old_rows = None;
         if let Some(rows) = result.rows {
+            if !self.rows_fresh() {
+                // The first rows ever have no rates, and the first after a break (another page, a
+                // hidden window) have averages over all of it: measure again shortly.
+                unsafe { SetTimer(self.hwnd(), TIMER_SETTLE, SETTLE_MS, None) };
+            }
             old_rows = Some(app.rows.replace(Rc::new(rows)));
             self.rows_time.set(Some(Instant::now()));
         }
 
-        if notify || old_rows.is_some() {
-            if let Some(page) = self.current_page() {
-                if old_rows.is_some() {
-                    page.changed(Change::Processes);
-                }
-                if app.perf.borrow().is_some() {
-                    page.changed(Change::Perf);
-                }
+        if old_rows.is_some() {
+            if let Some(page) = self.current_page().filter(|_| !self.opening.get()) {
+                page.changed(Change::Processes);
             }
         }
 
@@ -416,7 +557,7 @@ impl MainWindow {
             return;
         }
         if shown {
-            tray::add(self.hwnd(), self.small_icon, &instance::window_title());
+            tray::show(self.hwnd(), self.small_icon, &instance::window_title());
         } else {
             tray::remove(self.hwnd());
         }
@@ -499,7 +640,8 @@ impl MainWindow {
         let app = app();
         let theme = app.theme.get();
         let metrics = app.metrics.get();
-        let title = self.current.get().map_or("", PageKind::name);
+        let name = self.current.get().map_or("", PageKind::name);
+        let title = if self.stalled.get() { &format!("{name} (not updating)") } else { name };
         let uses_search = self.uses_search();
         let frame = self.search_frame();
         let search_focused = self.search_focused.get();
@@ -534,11 +676,29 @@ impl MainWindow {
 
     // ---- window state -------------------------------------------------------------
 
+    /// Reports when the window moves to or from a virtual desktop that is not on screen, and
+    /// when the display turns off (which a locked session also ends in).
+    fn watch_visibility(&self) {
+        unsafe extern "system" fn cloak_changed(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+            let window = app().window();
+            if hwnd == window.hwnd() {
+                window.update_suspended();
+            }
+        }
+        unsafe {
+            SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, std::ptr::null_mut(), Some(cloak_changed), GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+            RegisterPowerSettingNotification(self.hwnd(), &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
+    }
+
     fn update_suspended(&self) {
         let hwnd = self.hwnd();
-        let suspended = unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 };
+        let suspended = unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } || self.display_off.get() || is_cloaked(hwnd);
         if self.suspended.replace(suspended) == suspended {
             return;
+        }
+        if !suspended && self.current.get() == Some(PageKind::Performance) && !waited_longer_than(&self.perf_in_flight, PERF_WAIT) {
+            self.perf_blocking(); // as when the page is opened
         }
         if let Some(page) = self.current_page() {
             page.set_suspended(suspended);
@@ -567,15 +727,20 @@ impl MainWindow {
         let hwnd = self.hwnd();
         let bounds = self.normal_bounds.get();
         let maximized = unsafe { IsZoomed(hwnd) != 0 || (IsIconic(hwnd) != 0 && self.restore_maximized.get()) };
-        let mut settings = app().settings.borrow_mut();
-        if bounds.right > bounds.left {
-            settings.window_left = bounds.left;
-            settings.window_top = bounds.top;
-            settings.window_width = bounds.right - bounds.left;
-            settings.window_height = bounds.bottom - bounds.top;
+        {
+            let mut settings = app().settings.borrow_mut();
+            if bounds.right > bounds.left {
+                settings.window_left = bounds.left;
+                settings.window_top = bounds.top;
+                settings.window_width = bounds.right - bounds.left;
+                settings.window_height = bounds.bottom - bounds.top;
+            }
+            settings.window_maximized = maximized;
         }
-        settings.window_maximized = maximized;
-        settings.try_save();
+        // Gone from the screen first: the save waits for the disk. The borrow above must have
+        // ended, because hiding runs this window's handlers and they read the settings.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        app().settings.borrow().try_save();
     }
 
     fn tray_menu(&self) {
@@ -641,7 +806,14 @@ impl MainWindow {
     }
 
     fn update_marker(&self) {
-        let available = app().updates.is_update_available();
+        let updates = &app().updates;
+        // A finished check is remembered (and saved at exit); a failed one is repeated next time.
+        if let Some(result) = updates.last_result().filter(|result| result.latest_version.is_some()) {
+            let mut settings = app().settings.borrow_mut();
+            settings.last_update_check = unix_time();
+            settings.newer_version = result.is_update_available.then(|| result.latest_version_text.clone());
+        }
+        let available = app().settings.borrow().newer_version.as_deref().and_then(Version::parse).is_some_and(|newer| newer > updates.current_version());
         if let Some(settings) = self.nav.borrow().get(PageKind::Settings.index()) {
             button::set_marker(*settings, available);
         }
@@ -656,7 +828,7 @@ impl WindowProc for MainWindow {
         }
         if msg == self.taskbar_created && msg != 0 && self.tray_shown.get() {
             // Explorer restarted: the notification area forgot the icon.
-            tray::add(hwnd, self.small_icon, &instance::window_title());
+            tray::show(hwnd, self.small_icon, &instance::window_title());
             return Some(0);
         }
 
@@ -669,7 +841,9 @@ impl WindowProc for MainWindow {
             WM_SIZE => {
                 match wparam as u32 {
                     SIZE_MINIMIZED => {
-                        if app().settings.borrow().hide_when_minimized {
+                        let hide = app().settings.borrow().hide_when_minimized;
+                        // Never hide without an icon to come back from.
+                        if hide && tray::show(hwnd, self.small_icon, &instance::window_title()) {
                             unsafe { ShowWindow(hwnd, SW_HIDE) };
                         }
                     }
@@ -737,11 +911,24 @@ impl WindowProc for MainWindow {
             }
             WM_TIMER => {
                 match wparam {
-                    TIMER_TICK => self.tick(false),
+                    TIMER_TICK => {
+                        release_idle_buffer();
+                        self.update_suspended(); // should an event about it have been missed
+                        // Normally nothing is left to collect; a lost WM_APP_SAMPLED (a full
+                        // message queue refuses posts) would otherwise stop updates for good.
+                        self.on_sampled();
+                        self.tick(false);
+                    }
+                    TIMER_SETTLE => {
+                        unsafe { KillTimer(hwnd, TIMER_SETTLE) };
+                        self.tick(true);
+                    }
                     TIMER_UPDATE_CHECK => {
                         unsafe { KillTimer(hwnd, TIMER_UPDATE_CHECK) };
                         let updates = app().updates.clone();
-                        if updates.last_result().is_none() && !updates.is_checking() {
+                        // Once a day: the network and TLS libraries a check loads stay for good.
+                        let since = unix_time().checked_sub(app().settings.borrow().last_update_check);
+                        if since.is_none_or(|seconds| seconds >= 24 * 3600) && updates.last_result().is_none() && !updates.is_checking() {
                             crate::app::run_task(
                                 move || {
                                     updates.check();
@@ -784,6 +971,15 @@ impl WindowProc for MainWindow {
                 }
                 Some(0)
             }
+            WM_POWERBROADCAST if wparam == PBT_POWERSETTINGCHANGE as usize && lparam != 0 => {
+                // SAFETY: PBT_POWERSETTINGCHANGE carries a POWERBROADCAST_SETTING; this setting's data is a DWORD.
+                let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+                if setting.PowerSetting.data1 == GUID_SESSION_DISPLAY_STATUS.data1 && setting.DataLength >= 4 {
+                    self.display_off.set(setting.Data[0] == 0);
+                    self.update_suspended();
+                }
+                Some(1)
+            }
             WM_SETTINGCHANGE => {
                 // SAFETY: when set, lParam names the changed setting area.
                 let area = if lparam == 0 { String::new() } else { unsafe { from_wide_ptr(lparam as *const u16) } };
@@ -800,11 +996,26 @@ impl WindowProc for MainWindow {
                 if self.exiting.replace(true) {
                     return Some(0);
                 }
+                // A copy started from now on must wait for this one, not bring it forward.
+                win::set_text(hwnd, "");
                 if let Some(page) = self.current_page() {
                     page.deactivate();
                 }
                 self.save_window_state();
                 unsafe { DestroyWindow(hwnd) };
+                Some(0)
+            }
+            // Sign-out, shutdown, or an installer that needs the file: the process may end as soon as
+            // this returns, so it is the last chance to save.
+            WM_ENDSESSION => {
+                if wparam != 0 && !self.exiting.get() {
+                    self.save_window_state();
+                    // An installer needs the file free now; at sign-out Windows ends the process.
+                    if lparam & ENDSESSION_CLOSEAPP as isize != 0 {
+                        self.exiting.set(true);
+                        unsafe { DestroyWindow(hwnd) };
+                    }
+                }
                 Some(0)
             }
             WM_DESTROY => {
@@ -817,6 +1028,21 @@ impl WindowProc for MainWindow {
             _ => None,
         }
     }
+}
+
+fn waited_longer_than(since: &Cell<Option<Instant>>, time: Duration) -> bool {
+    since.get().is_some_and(|at| at.elapsed() > time)
+}
+
+/// Drawn by nobody although "visible": on another virtual desktop, for one.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), 4) };
+    cloaked != 0
+}
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// The work area of the monitor a window is on.
@@ -863,17 +1089,16 @@ fn title_bar_on_screen(bounds: &RECT) -> bool {
 
 /// The sample request sent before the window exists, so the first snapshot is taken while
 /// the window is being built.
-pub fn first_request(kind: PageKind) -> SampleRequest {
+pub fn first_request(kind: PageKind) -> Option<SampleRequest> {
     let procs = match kind {
         PageKind::Processes | PageKind::Details => Some(SampleOptions { resolve: false, details: false }),
         PageKind::Users => Some(SampleOptions::default()),
-        _ => None,
+        _ => return None,
     };
-    SampleRequest {
-        perf: true,
+    Some(SampleRequest {
         procs,
         sessions: kind == PageKind::Users,
         resolve_after: matches!(kind, PageKind::Processes | PageKind::Details).then_some(kind == PageKind::Details),
         ..SampleRequest::default()
-    }
+    })
 }

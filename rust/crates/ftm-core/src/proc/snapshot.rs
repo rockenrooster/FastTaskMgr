@@ -83,8 +83,8 @@ impl Snapshot {
     /// Takes a new snapshot. Returns false when the system call fails.
     pub fn read(&mut self) -> bool {
         self.length = 0;
-        if self.buffer.is_empty() {
-            self.buffer = vec![0u64; (1024 * 1024) / 8];
+        if self.buffer.is_empty() && !self.allocate(1024 * 1024) {
+            return false;
         }
 
         for _ in 0..8 {
@@ -100,12 +100,33 @@ impl Snapshot {
                 return false;
             }
 
-            // Grow-only: the size is kept for later samples.
-            let wanted = (capacity * 2).max(returned as usize + 64 * 1024);
-            self.buffer = vec![0u64; wanted.div_ceil(8)];
+            // Grow-only: the size is kept for later samples. Only an eighth more than needed, as
+            // the kernel locks the whole buffer on each call, which keeps all of it in memory.
+            let needed = (returned as usize).max(capacity);
+            if !self.allocate(needed + needed / 8) {
+                return false;
+            }
         }
 
         false
+    }
+
+    /// Gives the buffer back (a megabyte or more) until the next [`Snapshot::read`].
+    pub fn release(&mut self) {
+        self.buffer = Vec::new();
+        self.length = 0;
+    }
+
+    // The app's one large allocation, and the likeliest to fail when memory runs out: a missed
+    // sample is better than the abort an ordinary allocation failure ends in.
+    fn allocate(&mut self, bytes: usize) -> bool {
+        self.release();
+        let words = bytes.div_ceil(8);
+        if self.buffer.try_reserve_exact(words).is_err() {
+            return false;
+        }
+        self.buffer.resize(words, 0);
+        true
     }
 
     fn data(&self) -> &[u8] {

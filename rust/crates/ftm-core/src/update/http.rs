@@ -3,11 +3,12 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Networking::WinHttp::{
     URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 
 use crate::win::{from_wide_nul, last_error, to_wide};
@@ -49,8 +50,9 @@ impl Client {
     }
 
     /// Performs a GET, following redirects. `on_head` sees the status first and may stop
-    /// the transfer by returning an error; `on_data` receives the body in chunks.
-    pub fn get(&self, url: &str, accept: Option<&str>, on_head: &mut dyn FnMut(&ResponseHead) -> Result<()>, on_data: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<u32> {
+    /// the transfer by returning an error; `on_data` receives the body in chunks. WinHTTP's
+    /// timeouts start over with every byte, so `limit` bounds the whole body.
+    pub fn get(&self, url: &str, accept: Option<&str>, limit: Duration, on_head: &mut dyn FnMut(&ResponseHead) -> Result<()>, on_data: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<u32> {
         let (host, port, path) = crack_https_url(url)?;
         let connection = Internet(unsafe { WinHttpConnect(self.session.0, to_wide(&host).as_ptr(), port, 0) });
         if connection.0.is_null() {
@@ -74,14 +76,23 @@ impl Client {
         let status = query_number(&request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
         on_head(&ResponseHead { status, content_length: query_content_length(&request) })?;
 
+        let deadline = Instant::now() + limit;
         let mut buffer = vec![0u8; 81_920];
         loop {
-            let mut read = 0u32;
-            if unsafe { WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut read) } == 0 {
+            // ReadData alone waits until the buffer is full, however slowly the bytes come;
+            // this returns with the first ones, so the deadline is looked at.
+            let (mut available, mut read) = (0u32, 0u32);
+            if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
                 return Err(network_error());
             }
-            if read == 0 {
+            if available == 0 {
                 break;
+            }
+            if Instant::now() > deadline {
+                return Err(Error::msg("The server is answering too slowly."));
+            }
+            if unsafe { WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), available.min(buffer.len() as u32), &mut read) } == 0 {
+                return Err(network_error());
             }
             on_data(&buffer[..read as usize])?;
         }
@@ -91,7 +102,7 @@ impl Client {
     /// GETs a small resource into memory. Bodies over `limit` bytes are refused.
     pub fn get_bytes(&self, url: &str, accept: Option<&str>, limit: usize) -> Result<(u32, Vec<u8>)> {
         let mut body = Vec::new();
-        let status = self.get(url, accept, &mut |_| Ok(()), &mut |chunk| {
+        let status = self.get(url, accept, Duration::from_secs(60), &mut |_| Ok(()), &mut |chunk| {
             if body.len() + chunk.len() > limit {
                 return Err(Error::msg("The server's response is larger than expected."));
             }

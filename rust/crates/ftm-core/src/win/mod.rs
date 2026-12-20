@@ -219,9 +219,10 @@ pub fn contains_folded(haystack: &str, needle_folded: &str) -> bool {
         return true;
     }
 
-    if haystack.is_ascii() && needle_folded.is_ascii() {
+    if haystack.is_ascii() {
         let (hay, needle) = (haystack.as_bytes(), needle_folded.as_bytes());
-        if needle.len() > hay.len() {
+        // ASCII text never contains a needle with any other character.
+        if needle.len() > hay.len() || !needle_folded.is_ascii() {
             return false;
         }
 

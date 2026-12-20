@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use super::PerfSample;
 
 pub const HISTORY_LENGTH: usize = 120;
+/// Samples a device can be missing from before its history is dropped. Disk numbers and
+/// adapters come back, and the next holder of a key must not inherit an old graph.
+const KEPT_WITHOUT_DEVICE: u64 = 5;
 
 /// A fixed ring of the newest [`HISTORY_LENGTH`] values, each 0 to 100.
 #[derive(Clone)]
@@ -54,7 +57,9 @@ pub struct History {
     memory: Series,
     cores: Vec<Series>,
     // Disks, network adapters and GPUs, by the same key their tiles use.
-    keyed: HashMap<String, Series>,
+    // With the sample that last had the device.
+    keyed: HashMap<String, (Series, u64)>,
+    samples: u64,
 }
 
 impl History {
@@ -63,6 +68,7 @@ impl History {
     }
 
     pub fn record(&mut self, sample: &PerfSample) {
+        self.samples += 1;
         self.cpu.push(sample.cpu_percent);
         if self.cores.len() < sample.cpu_core_percents.len() {
             self.cores.resize_with(sample.cpu_core_percents.len(), Series::default);
@@ -84,15 +90,20 @@ impl History {
         for gpu in &sample.gpus {
             self.push_keyed(&gpu.key, gpu.utilization_percent);
         }
+        let oldest = self.samples.saturating_sub(KEPT_WITHOUT_DEVICE);
+        self.keyed.retain(|_, (_, last)| *last >= oldest);
     }
 
     fn push_keyed(&mut self, key: &str, value: f64) {
         match self.keyed.get_mut(key) {
-            Some(series) => series.push(value),
+            Some((series, last)) => {
+                series.push(value);
+                *last = self.samples;
+            }
             None => {
                 let mut series = Series::default();
                 series.push(value);
-                self.keyed.insert(key.to_string(), series);
+                self.keyed.insert(key.to_string(), (series, self.samples));
             }
         }
     }
@@ -102,7 +113,7 @@ impl History {
         match key {
             "cpu" => Some(&self.cpu),
             "memory" => Some(&self.memory),
-            _ => self.keyed.get(key),
+            _ => self.keyed.get(key).map(|(series, _)| series),
         }
     }
 
@@ -140,5 +151,55 @@ mod tests {
         series.push(250.0);
         series.push(f64::NAN);
         assert_eq!(series.iter().collect::<Vec<_>>(), [0.0, 100.0, 0.0]);
+    }
+
+    #[test]
+    fn a_device_that_is_gone_leaves_no_history_for_the_next_one() {
+        let sample = |disks: &[&str]| PerfSample {
+            repeated: false,
+            disks_pending: false,
+            cpu_percent: 0.0,
+            cpu_core_percents: Vec::new(),
+            cpu_info: std::sync::Arc::new(super::super::CpuInfo {
+                name: String::new(),
+                base_speed_ghz: 0.0,
+                sockets: 1,
+                cores: 1,
+                logical_processors: 1,
+                virtualization_enabled: false,
+                l1_cache_bytes: 0,
+                l2_cache_bytes: 0,
+                l3_cache_bytes: 0,
+            }),
+            cpu_speed_ghz: 0.0,
+            total_memory_bytes: 0,
+            available_memory_bytes: 0,
+            commit_total_bytes: 0,
+            commit_limit_bytes: 0,
+            system_cache_bytes: 0,
+            memory_details: Default::default(),
+            process_count: 0,
+            thread_count: 0,
+            handle_count: 0,
+            uptime_ms: 0,
+            disks: disks.iter().map(|key| super::super::DiskSample { key: (*key).into(), active_percent: 80.0, ..Default::default() }).collect(),
+            networks: Vec::new(),
+            gpus: Vec::new(),
+        };
+        let mut history = History::new();
+        for _ in 0..30 {
+            history.record(&sample(&["disk:0", "disk:3"]));
+        }
+        // One missed reading is not a removal.
+        history.record(&sample(&["disk:0"]));
+        history.record(&sample(&["disk:0", "disk:3"]));
+        assert_eq!(history.series("disk:3").map(Series::len), Some(31));
+        for _ in 0..60 {
+            history.record(&sample(&["disk:0"]));
+        }
+        // Another drive gets the number.
+        history.record(&sample(&["disk:0", "disk:3"]));
+        assert_eq!(history.series("disk:3").map(Series::len), Some(1));
+        assert_eq!(history.series("disk:0").map(Series::len), Some(93));
     }
 }

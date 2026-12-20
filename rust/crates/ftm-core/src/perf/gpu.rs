@@ -38,8 +38,6 @@ pub struct GpuInfo {
 pub struct GpuReading {
     /// Utilization of the busiest engine type, summed across that type's engines.
     pub busiest_percent: f64,
-    pub dedicated_bytes: i64,
-    pub shared_bytes: i64,
     /// Engine instances seen; zero means the system reports no GPU engines at all.
     pub engine_count: u32,
 }
@@ -179,6 +177,13 @@ impl Default for GpuSampler {
 }
 
 impl GpuSampler {
+    /// Opens the engine counters, the slow part of the first sample.
+    pub fn open(&mut self) {
+        if matches!(self.engines, EngineSource::Unprobed) {
+            self.engines = EngineCounters::open().map_or(EngineSource::Kernel, EngineSource::Counters);
+        }
+    }
+
     pub fn new() -> Self {
         Self { engines: EngineSource::Unprobed, adapters: Vec::new(), kernel_groups: Vec::new(), kernel_sums: Vec::new(), refreshed: None, last_sample: None }
     }
@@ -190,9 +195,7 @@ impl GpuSampler {
 
     /// `None` when the system reports no GPU engines at all.
     pub fn sample(&mut self) -> Option<GpuReading> {
-        if matches!(self.engines, EngineSource::Unprobed) {
-            self.engines = EngineCounters::open().map_or(EngineSource::Kernel, EngineSource::Counters);
-        }
+        self.open();
         if self.refreshed.is_none_or(|at| at.elapsed() >= ADAPTER_REFRESH) {
             self.refresh_adapters();
         }
@@ -208,20 +211,25 @@ impl GpuSampler {
             _ => self.sample_kernel_engines(&mut reading),
         }
 
+        (reading.engine_count > 0).then_some(reading)
+    }
+
+    /// (dedicated, shared) bytes in use, for the adapters the last sample found.
+    pub fn memory(&self) -> (i64, i64) {
+        let (mut dedicated, mut shared) = (0, 0);
         for adapter in &self.adapters {
             for segment in 0..adapter.segment_count {
                 if let Some((resident, aperture)) = query_segment(adapter.luid, segment) {
                     // Aperture segments are system memory shared with the GPU.
                     if aperture {
-                        reading.shared_bytes += resident;
+                        shared += resident;
                     } else {
-                        reading.dedicated_bytes += resident;
+                        dedicated += resident;
                     }
                 }
             }
         }
-
-        (reading.engine_count > 0).then_some(reading)
+        (dedicated, shared)
     }
 
     fn sample_kernel_engines(&mut self, reading: &mut GpuReading) {
@@ -480,7 +488,8 @@ mod tests {
             if let (Some(_), Some(reading)) = (first, second) {
                 assert!(reading.engine_count > 0);
                 assert!((0.0..=100.0).contains(&reading.busiest_percent));
-                assert!(reading.dedicated_bytes >= 0 && reading.shared_bytes >= 0);
+                let (dedicated, shared) = sampler.memory();
+                assert!(dedicated >= 0 && shared >= 0);
             }
         }
         if let Some(celsius) = query_temperature_celsius() {

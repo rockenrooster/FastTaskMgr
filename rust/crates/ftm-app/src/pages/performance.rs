@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetScrollInfo, HTCLIENT, IDC_HAND, IDC_SIZEWE, LoadCursorW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_TOP,
     SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SPI_GETWHEELSCROLLLINES, SetCursor, SystemParametersInfoW, WHEEL_DELTA,
-    WM_CONTEXTMENU, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SIZE,
     WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -51,6 +51,7 @@ const SPLIT_MIN: i32 = 170;
 const SPLIT_MAX: i32 = 260;
 const DETAIL_MIN: i32 = 220;
 
+#[derive(PartialEq)]
 struct Item {
     key: String,
     title: String,
@@ -58,7 +59,7 @@ struct Item {
     color: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 enum DetailGraph {
     #[default]
     None,
@@ -96,6 +97,17 @@ struct State {
     tracking_stats: bool,
 }
 
+/// Why the page is rendered, which decides what can have changed on screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    /// Another selection, other tiles, or the page comes on screen: everything.
+    All,
+    /// A new sample: the graphs, and the texts that differ.
+    Sample,
+    /// New temperatures or drive health: the texts that differ.
+    Readings,
+}
+
 #[derive(Clone, Copy)]
 enum Part {
     Sidebar,
@@ -127,7 +139,9 @@ pub struct PerformancePage {
     hwnd: Cell<HWND>,
     windows: OnceCell<Windows>,
     state: RefCell<State>,
-    /// Sidebar width in pixels.
+    /// Sidebar width in pixels: what the user chose, and what fits right now. Kept apart,
+    /// because a minimized window has no room at all.
+    chosen_split: Cell<i32>,
     split: Cell<i32>,
     /// While dragging the splitter: the grab offset from the splitter's left edge.
     drag: Cell<Option<i32>>,
@@ -142,6 +156,7 @@ impl PerformancePage {
             hwnd: Cell::new(std::ptr::null_mut()),
             windows: OnceCell::new(),
             state: RefCell::new(State { selected: "cpu".into(), ..State::default() }),
+            chosen_split: Cell::new(app().metrics.get().px(SPLIT_DEFAULT)),
             split: Cell::new(app().metrics.get().px(SPLIT_DEFAULT)),
             drag: Cell::new(None),
             active: Cell::new(false),
@@ -163,19 +178,22 @@ impl PerformancePage {
         page
     }
 
-    fn render(&self) {
+    /// Rebuilds what is shown from the newest sample and readings, and repaints what differs.
+    fn render(&self, refresh: Refresh) {
         let app = app();
         let Some(sample) = app.perf.borrow().clone() else {
             return;
         };
         let readings = app.sensors.latest();
         let hidden = app.settings.borrow().hidden_performance_items.clone();
-        let (layout_changed, changed_stats) = {
+        let (layout_changed, changed_stats, changed_tiles, header_changed, graph_changed) = {
             let mut state = self.state.borrow_mut();
             let previous_stats = std::mem::take(&mut state.stats);
-            let previous_visible = state.visible.len();
+            let previous_visible = std::mem::take(&mut state.visible);
             let previous_selected = state.selected.clone();
-            state.items = build_items(&sample, &readings);
+            let previous_header = (std::mem::take(&mut state.title), std::mem::take(&mut state.subtitle));
+            let previous_graph = std::mem::take(&mut state.graph);
+            let previous_items = std::mem::replace(&mut state.items, build_items(&sample, &readings));
             let visible: Vec<usize> = (0..state.items.len()).filter(|index| !hidden.contains(&state.items[*index].key)).collect();
             if !visible.iter().any(|index| state.items[*index].key == state.selected) {
                 state.selected = visible.first().map_or_else(|| "cpu".to_string(), |index| state.items[*index].key.clone());
@@ -185,9 +203,14 @@ impl PerformancePage {
                 state.hover = None;
             }
             build_detail(&mut state, &sample, &readings);
-            let layout_changed = state.visible.len() != previous_visible || state.selected != previous_selected || state.stats.len() != previous_stats.len();
-            let changed: Vec<usize> = (0..state.stats.len()).filter(|index| previous_stats.get(*index) != state.stats.get(*index)).collect();
-            (layout_changed, changed)
+            // Two network adapters can trade places when Windows changes which one it prefers.
+            let reordered = previous_items.iter().map(|item| &item.key).ne(state.items.iter().map(|item| &item.key));
+            let layout_changed =
+                refresh == Refresh::All || reordered || state.visible != previous_visible || state.selected != previous_selected || state.stats.len() != previous_stats.len();
+            let changed_stats: Vec<usize> = (0..state.stats.len()).filter(|index| previous_stats.get(*index) != state.stats.get(*index)).collect();
+            let changed_tiles: Vec<usize> = (0..state.visible.len()).filter(|position| previous_items.get(state.visible[*position]) != state.items.get(state.visible[*position])).collect();
+            let header_changed = previous_header.0 != state.title || previous_header.1 != state.subtitle;
+            (layout_changed, changed_stats, changed_tiles, header_changed, previous_graph != state.graph)
         };
 
         let Some(windows) = self.windows.get() else {
@@ -197,16 +220,36 @@ impl PerformancePage {
             self.update_sidebar_scroll();
             self.layout_right();
             invalidate(windows.stats);
-        } else {
-            // Most figures stay the same from one second to the next; repaint the others.
-            let (width, _) = client_size(windows.stats);
-            let state = self.state.borrow();
-            for index in changed_stats {
-                win::invalidate_rect(windows.stats, &self.stat_rect(index, width, state.stats.len(), state.stats_scroll));
+            invalidate(windows.sidebar);
+            invalidate(windows.detail);
+            return;
+        }
+
+        // Most texts stay the same from one second to the next; repaint the others.
+        let state = self.state.borrow();
+        let (width, _) = client_size(windows.stats);
+        for index in changed_stats {
+            win::invalidate_rect(windows.stats, &self.stat_rect(index, width, state.stats.len(), state.stats_scroll));
+        }
+        let (width, _) = client_size(windows.sidebar);
+        for position in 0..state.visible.len() {
+            let tile = self.tile_rect(position, width, state.sidebar_scroll);
+            let graph = self.tile_graph(&tile);
+            if refresh == Refresh::Sample {
+                win::invalidate_rect(windows.sidebar, &graph);
+            }
+            if changed_tiles.contains(&position) {
+                win::invalidate_rect(windows.sidebar, &rect(graph.right, tile.top, tile.right, tile.bottom));
             }
         }
-        invalidate(windows.sidebar);
-        invalidate(windows.detail);
+        let (width, height) = client_size(windows.detail);
+        let header = self.header_height();
+        if header_changed {
+            win::invalidate_rect(windows.detail, &rect(0, 0, width, header));
+        }
+        if refresh == Refresh::Sample || graph_changed {
+            win::invalidate_rect(windows.detail, &rect(0, header, width, height));
+        }
     }
 
     fn on_screen(&self) -> bool {
@@ -225,12 +268,10 @@ impl PerformancePage {
         let Some(windows) = self.windows.get() else {
             return;
         };
-        let metrics = app().metrics.get();
         let (width, height) = client_size(self.hwnd.get());
-        let split = self.clamp_split(self.split.get(), width);
+        let split = self.clamp_split(self.chosen_split.get(), width);
         self.split.set(split);
         move_window(windows.sidebar, 0, 0, split, height);
-        let _ = metrics;
         self.layout_right();
         self.update_sidebar_scroll();
     }
@@ -312,6 +353,14 @@ impl PerformancePage {
         rect(padding, top, width - padding, top + height)
     }
 
+    /// The graph in a tile's left part; the text is right of it.
+    fn tile_graph(&self, tile: &RECT) -> RECT {
+        let metrics = app().metrics.get();
+        let width = ((tile.right - tile.left) / 4).clamp(metrics.px(42), metrics.px(58));
+        let (left, top) = (tile.left + metrics.px(4), tile.top + metrics.px(8));
+        rect(left, top, left + width, top + metrics.px(48))
+    }
+
     fn sidebar_content_height(&self) -> i32 {
         let (padding, height, gap, _, _) = self.tile_metrics();
         let count = self.state.borrow().visible.len() as i32;
@@ -363,9 +412,7 @@ impl PerformancePage {
                 };
                 surface.fill(&tile, back);
 
-                let tile_width = tile.right - tile.left;
-                let graph_width = (tile_width / 4).clamp(metrics.px(42), metrics.px(58));
-                let graph_bounds = rect(tile.left + metrics.px(4), tile.top + metrics.px(8), tile.left + metrics.px(4) + graph_width, tile.top + metrics.px(8) + metrics.px(48));
+                let graph_bounds = self.tile_graph(&tile);
                 graph::draw(surface, graph_bounds, history.series(&item.key), item.color, back, true, "", &theme, &metrics);
 
                 let text_left = graph_bounds.right + metrics.px(10);
@@ -386,7 +433,7 @@ impl PerformancePage {
             state.selected = key.to_string();
             state.stats_scroll = 0;
         }
-        self.render();
+        self.render(Refresh::All);
     }
 
     fn sidebar_menu(&self, screen_x: i32, screen_y: i32) {
@@ -464,8 +511,8 @@ impl PerformancePage {
     }
 
     fn save_hidden(&self) {
-        app().settings.borrow().try_save();
-        self.render();
+        app().settings.borrow().save_later();
+        self.render(Refresh::All);
     }
 
     fn scroll_sidebar(&self, delta: i32) {
@@ -815,11 +862,15 @@ impl WindowProc for PerformancePage {
                 Some(0)
             }
             WM_MOUSEMOVE => {
+                const MK_LBUTTON: WPARAM = 1;
+                if wparam & MK_LBUTTON == 0 {
+                    self.drag.set(None); // released where this window was not told
+                }
                 if let Some(offset) = self.drag.get() {
                     let (width, _) = client_size(hwnd);
                     let split = self.clamp_split(x_of(lparam) - offset, width);
                     if split != self.split.get() {
-                        self.split.set(split);
+                        self.chosen_split.set(split);
                         self.layout();
                         invalidate(hwnd);
                     }
@@ -830,6 +881,11 @@ impl WindowProc for PerformancePage {
                 if self.drag.take().is_some() {
                     unsafe { ReleaseCapture() };
                 }
+                Some(0)
+            }
+            WM_CAPTURECHANGED => {
+                // Also when another window takes the mouse mid-drag (Alt+Tab, a UAC prompt).
+                self.drag.set(None);
                 Some(0)
             }
             _ => common_message(hwnd, msg, wparam, lparam),
@@ -854,7 +910,7 @@ impl Page for PerformancePage {
         self.active.set(true);
         self.update_sensor_polling();
         // Paint at once, with the history gathered in the background.
-        self.render();
+        self.render(Refresh::All);
     }
 
     fn deactivate(&self) {
@@ -864,7 +920,8 @@ impl Page for PerformancePage {
 
     fn changed(&self, change: Change) {
         match change {
-            Change::Perf | Change::Sensors if self.on_screen() => crate::dev::time("perf_render", || self.render()),
+            Change::Perf if self.on_screen() => crate::dev::time("perf_render", || self.render(Refresh::Sample)),
+            Change::Sensors if self.on_screen() => crate::dev::time("perf_render", || self.render(Refresh::Readings)),
             Change::Settings => self.update_sensor_polling(),
             _ => {}
         }
@@ -875,7 +932,7 @@ impl Page for PerformancePage {
         self.update_sensor_polling();
         if !suspended && self.active.get() {
             // Catch up at once instead of showing the frame from before minimizing.
-            self.render();
+            self.render(Refresh::All);
         }
     }
 
@@ -897,7 +954,7 @@ impl Page for PerformancePage {
 
     fn apply_dpi(&self, old_dpi: u32, new_dpi: u32) {
         if old_dpi > 0 && old_dpi != new_dpi {
-            self.split.set((self.split.get() * new_dpi as i32 + old_dpi as i32 / 2) / old_dpi as i32);
+            self.chosen_split.set((self.chosen_split.get() * new_dpi as i32 + old_dpi as i32 / 2) / old_dpi as i32);
         }
         if let Some(windows) = self.windows.get() {
             send(windows.tooltip, TTM_SETMAXTIPWIDTH, 0, app().metrics.get().px(400) as isize);

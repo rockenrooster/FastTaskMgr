@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use ftm_core::perf::PerfSampler;
+use ftm_core::perf::{Detail, PerfSampler};
 use ftm_core::proc::{ProcessSampler, SampleOptions};
 use ftm_core::win::pdh::PdhQuery;
 use ftm_core::{format, perf};
@@ -38,12 +38,12 @@ fn perf_compare(ticks: u32) {
     let gpu_shared = reference.add(r"\GPU Adapter Memory(*)\Shared Usage");
     let cpu_performance = reference.add(r"\Processor Information(_Total)\% Processor Performance");
     reference.collect();
-    let _ = sampler.sample();
+    let _ = sampler.sample(Detail::Full);
 
     for tick in 1..=ticks {
         std::thread::sleep(Duration::from_millis(1000));
         let started = Instant::now();
-        let sample = sampler.sample();
+        let sample = sampler.sample(Detail::Full);
         let sample_micros = started.elapsed().as_micros();
         reference.collect();
 
@@ -209,7 +209,7 @@ fn timing() {
     let mut gpu = perf::gpu::GpuSampler::new();
     let mut gpu_kernel = perf::gpu::GpuSampler::with_kernel_engines();
     let mut cores = Vec::new();
-    let _ = (cpu.sample_total(), disks.sample(), networks.sample(), gpu.sample(), gpu_kernel.sample());
+    let _ = (disks.sample(true), networks.sample(), gpu.sample(), gpu_kernel.sample());
     let part = |name: &str, body: &mut dyn FnMut()| {
         let started = Instant::now();
         for _ in 0..rounds {
@@ -218,7 +218,6 @@ fn timing() {
         println!("  {name:<32}{:>8.3} ms", started.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
     };
     part("cpu total + cores + speed", &mut || {
-        cpu.sample_total();
         cpu.sample_cores(&mut cores);
         cpu.speed_ghz();
     });
@@ -226,16 +225,16 @@ fn timing() {
         let _ = perf::memory::sample();
     });
     part("disks", &mut || {
-        let _ = disks.sample();
+        let _ = disks.sample(true);
     });
     part("networks", &mut || {
         let _ = networks.sample();
     });
     part("gpu (counter set)", &mut || {
-        let _ = gpu.sample();
+        let _ = (gpu.sample(), gpu.memory());
     });
     part("gpu (kernel, engine by engine)", &mut || {
-        let _ = gpu_kernel.sample();
+        let _ = (gpu_kernel.sample(), gpu_kernel.memory());
     });
 
     let started = Instant::now();
@@ -266,13 +265,17 @@ fn timing() {
     let mut perf = PerfSampler::new();
     println!("perf sampler construction:        {:>8.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     let started = Instant::now();
-    let _ = perf.sample();
+    let _ = perf.sample(Detail::Full);
     println!("first perf sample:                {:>8.2} ms", started.elapsed().as_secs_f64() * 1000.0);
-    let started = Instant::now();
-    for _ in 0..rounds {
-        let _ = perf.sample();
+    // Samples closer together than a quarter of a second only repeat the last one.
+    let mut spent = Duration::ZERO;
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(260));
+        let started = Instant::now();
+        let _ = perf.sample(Detail::Full);
+        spent += started.elapsed();
     }
-    println!("steady perf sample:               {:>8.3} ms", started.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+    println!("steady perf sample:               {:>8.3} ms", spent.as_secs_f64() * 1000.0 / 10.0);
 }
 
 fn sensors_once() {

@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use ftm_core::proc::SampleOptions;
 use ftm_core::settings::TableSort;
-use ftm_core::win::{contains_folded, fold_case};
+use ftm_core::win::{cmp_ignore_case, contains_folded, fold_case};
 
 use crate::app::app;
 use crate::ui::button::{self, ButtonKind};
@@ -211,11 +211,35 @@ pub trait GridModel: 'static {
     type Row: 'static;
     const COLUMNS: &'static [Column];
     fn cell(row: &Self::Row, column: usize, out: &mut String);
-    fn compare(a: &Self::Row, b: &Self::Row, column: usize) -> Ordering;
+    /// What `column` is sorted by.
+    fn sort_key(row: &Self::Row, column: usize) -> SortKey<'_>;
     /// `filter` is non-empty and already folded with [`fold_case`].
     fn matches(row: &Self::Row, filter: &str) -> bool;
     /// An identity that survives refreshes, used to keep the selection.
     fn key(row: &Self::Row) -> u64;
+}
+
+/// What a row is sorted by. Read once per row before sorting: the sampler thread may still be
+/// filling in a process's facts, and a value that changes during a sort makes it panic.
+pub enum SortKey<'a> {
+    Number(u64),
+    Real(f64),
+    /// Compared as it is.
+    Exact(&'a str),
+    /// Compared without regard to case.
+    Text(&'a str),
+}
+
+impl SortKey<'_> {
+    fn compare(&self, other: &SortKey) -> Ordering {
+        match (self, other) {
+            (SortKey::Number(a), SortKey::Number(b)) => a.cmp(b),
+            (SortKey::Real(a), SortKey::Real(b)) => a.total_cmp(b),
+            (SortKey::Exact(a), SortKey::Exact(b)) => a.cmp(b),
+            (SortKey::Text(a), SortKey::Text(b)) => cmp_ignore_case(a, b),
+            _ => Ordering::Equal, // one column has one kind of key
+        }
+    }
 }
 
 pub struct GridView<M: GridModel> {
@@ -285,9 +309,10 @@ impl<M: GridModel> Grid<M> {
             order.clear();
             order.extend((0..rows.len()).filter(|index| filter.is_empty() || M::matches(&rows[*index], &filter)));
             let (column, descending) = (self.table.sort_column(), self.table.sort_descending());
+            let keys: Vec<SortKey> = rows.iter().map(|row| M::sort_key(row, column)).collect();
             // Stable, so equal rows keep the order the system listed them in.
             order.sort_by(|a, b| {
-                let ordering = M::compare(&rows[*a], &rows[*b], column);
+                let ordering = keys[*a].compare(&keys[*b]);
                 if descending { ordering.reverse() } else { ordering }
             });
         }
@@ -321,8 +346,13 @@ impl<M: GridModel> Grid<M> {
         selected.first().map(|index| (rows.clone(), *index))
     }
 
-    pub fn select_key(&self, key: u64) -> bool {
-        self.table.select_key(&*self.view.borrow(), key)
+    /// Selects the first row shown that `wanted` accepts and scrolls to it. False without one.
+    pub fn select_where(&self, wanted: impl Fn(&M::Row) -> bool) -> bool {
+        let row = {
+            let view = self.view.borrow();
+            view.order.iter().position(|index| wanted(&view.rows[*index]))
+        };
+        row.inspect(|row| self.table.select_row(*row)).is_some()
     }
 
     /// Routes a WM_NOTIFY. Sort changes are applied and remembered here.
@@ -333,13 +363,9 @@ impl<M: GridModel> Grid<M> {
             TableNotify::Result(result) => GridEvent::Handled(result),
             TableNotify::DeletePressed => GridEvent::DeletePressed,
             TableNotify::SortChanged => {
-                {
-                    let mut settings = app().settings.borrow_mut();
-                    settings
-                        .table_sorts
-                        .insert(self.settings_key.to_string(), TableSort { column: self.table.sort_column_title().to_string(), descending: self.table.sort_descending() });
-                    settings.try_save();
-                }
+                let sort = TableSort { column: self.table.sort_column_title().to_string(), descending: self.table.sort_descending() };
+                app().settings.borrow_mut().table_sorts.insert(self.settings_key.to_string(), sort);
+                app().settings.borrow().save_later();
                 self.rebuild();
                 GridEvent::Handled(0)
             }
@@ -347,13 +373,10 @@ impl<M: GridModel> Grid<M> {
     }
 }
 
-/// Case-insensitive ordering of two texts.
-pub fn cmp_text(a: &str, b: &str) -> Ordering {
-    ftm_core::win::cmp_ignore_case(a, b)
-}
-
-pub fn cmp_f64(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+/// A process's identity across refreshes: a PID alone can pass to another process while the page
+/// is not on screen, and the selection with it.
+pub fn process_key(row: &ftm_core::proc::ProcRow) -> u64 {
+    (row.create_time as u64).rotate_left(32) ^ row.pid as u64
 }
 
 /// True when the decimal form of `value` contains `needle` (a process ID search).

@@ -1,18 +1,17 @@
 //! Services: Win32 services from the Service Control Manager, with start, stop and restart.
 
 use std::cell::{Cell, OnceCell};
-use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, WM_COMMAND, WM_CONTEXTMENU, WM_NOTIFY, WM_SIZE, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, MB_ICONERROR, MB_OK, SetTimer, WM_COMMAND, WM_CONTEXTMENU, WM_NOTIFY, WM_SIZE, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT};
 
 use ftm_core::format;
 use ftm_core::services::{self, ServiceRow};
 use ftm_core::win::shell;
 
-use super::{Grid, GridEvent, GridModel, Page, PageKind, Toolbar, cmp_text, common_message, has, layout_table_page};
-use crate::app::{app, run_task};
+use super::{Grid, GridEvent, GridModel, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page};
+use crate::app::{SERVICE_ACTIONS, app, run_task};
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
 use crate::ui::table::{Column, column, key_of};
@@ -25,6 +24,7 @@ const ID_OPEN_SERVICES: i32 = 104;
 const ID_SEARCH_ONLINE: i32 = 105;
 const ID_REFRESH: i32 = 106;
 const ID_TABLE: i32 = 200;
+const TIMER_PENDING: usize = 1;
 
 const MENU_START: u32 = 1;
 const MENU_STOP: u32 = 2;
@@ -52,15 +52,14 @@ impl GridModel for ServicesModel {
         }
     }
 
-    fn compare(a: &ServiceRow, b: &ServiceRow, column: usize) -> Ordering {
+    fn sort_key(row: &ServiceRow, column: usize) -> SortKey<'_> {
         match column {
-            0 => cmp_text(&a.name, &b.name),
-            1 => a.pid.cmp(&b.pid),
-            2 => cmp_text(&a.description, &b.description),
-            3 => a.status.cmp(b.status),
-            4 => cmp_text(&a.display_name, &b.display_name),
-            5 => cmp_text(&a.group, &b.group),
-            _ => Ordering::Equal,
+            0 => SortKey::Text(&row.name),
+            1 => SortKey::Number(row.pid as u64),
+            2 => SortKey::Text(&row.description),
+            3 => SortKey::Exact(row.status),
+            4 => SortKey::Text(&row.display_name),
+            _ => SortKey::Text(&row.group),
         }
     }
 
@@ -133,13 +132,17 @@ impl ServicesPage {
         }
         let repository = app().services.clone();
         let me = self.me.clone();
-        run_task(
+        let started = run_task(
             move || repository.lock().map(|mut repository| repository.list()).unwrap_or_default(),
             move |rows| {
                 let Some(page) = me.upgrade() else {
                     return;
                 };
                 page.loading.set(false);
+                // Start and Stop return while the service is still on its way: look again until it settles.
+                if rows.iter().any(|row| row.status.ends_with("pending")) && win::is_visible(page.hwnd.get()) {
+                    unsafe { SetTimer(page.hwnd.get(), TIMER_PENDING, 1000, None) };
+                }
                 if let Some(grid) = page.grid() {
                     grid.set_rows(Rc::new(rows));
                 }
@@ -148,6 +151,9 @@ impl ServicesPage {
                 }
             },
         );
+        if !started {
+            self.loading.set(false);
+        }
     }
 
     fn act(&self, action: Action) {
@@ -157,10 +163,15 @@ impl ServicesPage {
         let name = rows[index].name.clone();
         let me = self.me.clone();
         run_task(
-            move || match action {
-                Action::Start => services::start(&name),
-                Action::Stop => services::stop(&name),
-                Action::Restart => services::restart(&name),
+            move || {
+                SERVICE_ACTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let result = match action {
+                    Action::Start => services::start(&name),
+                    Action::Stop => services::stop(&name),
+                    Action::Restart => services::restart(&name),
+                };
+                SERVICE_ACTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                result
             },
             move |result| {
                 let Some(page) = me.upgrade() else {
@@ -172,6 +183,8 @@ impl ServicesPage {
                 page.load();
             },
         );
+        // A restart can take a while; show the states it goes through.
+        unsafe { SetTimer(self.hwnd.get(), TIMER_PENDING, 1000, None) };
     }
 
     fn command(&self, id: i32) {
@@ -238,6 +251,11 @@ impl WindowProc for ServicesPage {
                 if let Some(id) = button::clicked(wparam) {
                     self.command(id);
                 }
+                Some(0)
+            }
+            WM_TIMER if wparam == TIMER_PENDING => {
+                unsafe { KillTimer(hwnd, TIMER_PENDING) };
+                self.load();
                 Some(0)
             }
             WM_NOTIFY => match parts.grid.notify(lparam) {

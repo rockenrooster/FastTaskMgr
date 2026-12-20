@@ -15,7 +15,9 @@ use windows_sys::Win32::System::Services::{
 use crate::win::{cmp_ignore_case, from_wide_ptr, last_error, to_wide};
 use crate::{Error, Result};
 
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Runs on its own thread and holds no lock, so a slow service can have its time: giving up
+/// early would leave it stopped instead of restarted.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(125);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRow {
@@ -75,21 +77,21 @@ impl ServiceRepository {
             return Vec::new();
         }
 
-        // A service registered between the size query and the read makes the buffer too
-        // small; retry with the new size instead of showing an empty list.
-        let mut bytes_needed = 0u32;
-        for _ in 0..4 {
-            let mut buffer = vec![0u64; (bytes_needed as usize).div_ceil(8)];
+        // The most the call accepts; it holds about 1500 services. Beyond that (many signed-in
+        // users, each with their own) the list comes in parts.
+        let mut buffer = vec![0u64; 256 * 1024 / 8];
+        let mut rows = Vec::new();
+        let mut resume = 0u32;
+        loop {
             let mut more_needed = 0u32;
             let mut returned = 0u32;
-            let mut resume = 0u32;
             let ok = unsafe {
                 EnumServicesStatusExW(
                     manager.0,
                     SC_ENUM_PROCESS_INFO,
                     SERVICE_WIN32,
                     SERVICE_STATE_ALL,
-                    if buffer.is_empty() { null_mut() } else { buffer.as_mut_ptr().cast() },
+                    buffer.as_mut_ptr().cast(),
                     (buffer.len() * 8) as u32,
                     &mut more_needed,
                     &mut returned,
@@ -97,25 +99,26 @@ impl ServiceRepository {
                     null(),
                 )
             };
-            if ok != 0 {
-                return self.read_services(&manager, &buffer, returned as usize);
+            let more = ok == 0 && last_error() == ERROR_MORE_DATA && returned > 0;
+            if ok == 0 && !more {
+                break;
             }
-
-            if last_error() != ERROR_MORE_DATA || more_needed == 0 {
-                return Vec::new();
+            self.read_services(&manager, &buffer, returned as usize, &mut rows);
+            if !more {
+                break;
             }
-            bytes_needed += more_needed;
         }
 
-        Vec::new()
+        rows.sort_by(|a, b| cmp_ignore_case(&a.display_name, &b.display_name));
+        rows
     }
 
-    fn read_services(&mut self, manager: &ScHandle, buffer: &[u64], returned: usize) -> Vec<ServiceRow> {
+    fn read_services(&mut self, manager: &ScHandle, buffer: &[u64], returned: usize, rows: &mut Vec<ServiceRow>) {
         let count = returned.min(buffer.len() * 8 / size_of::<ENUM_SERVICE_STATUS_PROCESSW>());
         // SAFETY: the SCM wrote `returned` entries at the start of the u64-aligned buffer;
         // their string pointers lead into the same buffer.
         let entries = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count) };
-        let mut rows = Vec::with_capacity(count);
+        rows.reserve(count);
         for entry in entries {
             let name = unsafe { from_wide_ptr(entry.lpServiceName) };
             let display_name = unsafe { from_wide_ptr(entry.lpDisplayName) };
@@ -129,9 +132,6 @@ impl ServiceRepository {
                 group,
             });
         }
-
-        rows.sort_by(|a, b| cmp_ignore_case(&a.display_name, &b.display_name));
-        rows
     }
 
     fn config_for(&mut self, manager: &ScHandle, service_name: &str) -> (String, String) {

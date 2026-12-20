@@ -221,7 +221,7 @@ impl SettingsPage {
             self.show_save_status("Saved app settings; integration unchanged", false);
         }
 
-        if checked(ID_ALWAYS_ADMIN) && !app.is_admin {
+        if checked(ID_ALWAYS_ADMIN) && !ftm_core::win::shell::is_administrator() {
             message_box(self.hwnd.get(), &format!("{PRODUCT_NAME} will request administrator rights the next time it starts."), PRODUCT_NAME, MB_OK | MB_ICONINFORMATION);
         }
     }
@@ -716,7 +716,8 @@ impl Page for SettingsPage {
         self.texts.borrow_mut().save_status.clear();
         self.refresh_update_texts();
         let updates = &app().updates;
-        if updates.last_result().is_none() && !updates.is_checking() {
+        // Not by itself in a development instance; see MainWindow::start.
+        if updates.last_result().is_none() && !updates.is_checking() && ftm_core::settings::dev_instance().is_none() {
             self.check_for_updates();
         }
     }

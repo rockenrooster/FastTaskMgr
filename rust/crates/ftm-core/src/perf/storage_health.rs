@@ -109,7 +109,8 @@ fn query_temperature_property(device: &Handle) -> Option<f64> {
     if u16_at(&descriptor, INFO_COUNT_OFFSET)? == 0 {
         return None;
     }
-    u16_at(&descriptor, FIRST_TEMPERATURE_OFFSET).map(|raw| raw as i16 as f64)
+    const NOT_REPORTED: u16 = 0x8000; // STORAGE_TEMPERATURE_VALUE_NOT_REPORTED
+    u16_at(&descriptor, FIRST_TEMPERATURE_OFFSET).filter(|raw| *raw != NOT_REPORTED).map(|raw| raw as i16 as f64)
 }
 
 // The request is a STORAGE_PROPERTY_QUERY whose additional parameters are a

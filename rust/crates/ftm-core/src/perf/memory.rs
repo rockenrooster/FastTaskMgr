@@ -26,19 +26,25 @@ pub struct MemoryCounters {
     pub handle_count: u32,
 }
 
-pub fn sample() -> MemoryCounters {
+/// Total and available physical memory. The system-wide process, thread and handle counts make
+/// [`sample`] about seventy times dearer, so it is only called when they are shown.
+pub fn sample_physical() -> (u64, u64) {
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     unsafe { GlobalMemoryStatusEx(&mut status) };
+    (status.ullTotalPhys, status.ullAvailPhys)
+}
 
+pub fn sample() -> MemoryCounters {
+    let (total_bytes, available_bytes) = sample_physical();
     let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
     info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
     unsafe { GetPerformanceInfo(&mut info, info.cb) };
     let page = info.PageSize as u64;
 
     MemoryCounters {
-        total_bytes: status.ullTotalPhys,
-        available_bytes: status.ullAvailPhys,
+        total_bytes,
+        available_bytes,
         commit_total_bytes: info.CommitTotal as u64 * page,
         commit_limit_bytes: info.CommitLimit as u64 * page,
         system_cache_bytes: info.SystemCache as u64 * page,

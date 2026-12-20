@@ -15,7 +15,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HICON, IDC_ARROW, LoadCursorW, MessageBoxW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    GetWindowTextW, HICON, IDC_ARROW, IsWindowVisible, LoadCursorW, MessageBoxW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW,
 };
 use windows_sys::core::PCWSTR;
@@ -57,7 +57,11 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     unsafe {
         if msg == WM_NCCREATE {
             let create = lparam as *const CREATESTRUCTW;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*create).lpCreateParams as isize);
+            let pending = (*create).lpCreateParams as *mut Option<Rc<dyn WindowProc>>;
+            // SAFETY: `create` below passes its own handler slot, alive for the call.
+            if let Some(handler) = pending.as_mut().and_then(Option::take) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(handler)) as isize);
+            }
         }
 
         let slot = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Rc<dyn WindowProc>;
@@ -79,8 +83,10 @@ unsafe extern "system" fn dispatch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 /// Creates a window of one of this app's classes, driven by `handler`.
 #[allow(clippy::too_many_arguments)]
 pub fn create(class: PCWSTR, title: &str, style: u32, ex_style: u32, bounds: RECT, parent: HWND, handler: Rc<dyn WindowProc>) -> HWND {
-    let slot = Box::into_raw(Box::new(handler));
-    let hwnd = unsafe {
+    // WM_NCCREATE takes the handler; from then on WM_NCDESTROY releases it, also when creating
+    // the window fails later on. If it never gets that far, the handler is dropped here.
+    let mut handler = Some(handler);
+    unsafe {
         CreateWindowExW(
             ex_style,
             class,
@@ -93,14 +99,9 @@ pub fn create(class: PCWSTR, title: &str, style: u32, ex_style: u32, bounds: REC
             parent,
             null_mut(),
             instance(),
-            slot.cast::<c_void>(),
+            (&raw mut handler).cast::<c_void>(),
         )
-    };
-    if hwnd.is_null() {
-        // Creation failed before WM_NCDESTROY could release the handler.
-        drop(unsafe { Box::from_raw(slot) });
     }
-    hwnd
 }
 
 /// Creates a system control (button, edit, list view, ...) with a control id.
@@ -137,6 +138,10 @@ pub fn move_window(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
 
 pub fn show(hwnd: HWND, visible: bool) {
     unsafe { ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE }) };
+}
+
+pub fn is_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
 pub fn invalidate(hwnd: HWND) {

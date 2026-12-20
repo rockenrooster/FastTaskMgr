@@ -8,13 +8,13 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_TOP};
 
 use super::gdi::mix;
-use super::paint::Surface;
+use super::paint::{Scratch, Surface};
 use super::theme::{Metrics, Theme};
 use ftm_core::perf::Series;
 
 thread_local! {
     static POINTS: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) };
-    static COVERAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch::new()) };
 }
 
 /// Draws one graph into `bounds`, over a background the caller already painted.
@@ -42,8 +42,8 @@ pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, line_c
 
     if let Some(series) = series.filter(|series| series.len() >= 2) {
         POINTS.with(|points| {
-            COVERAGE.with(|coverage| {
-                let (Ok(mut points), Ok(mut coverage)) = (points.try_borrow_mut(), coverage.try_borrow_mut()) else {
+            SCRATCH.with(|scratch| {
+                let (Ok(mut points), Ok(mut scratch)) = (points.try_borrow_mut(), scratch.try_borrow_mut()) else {
                     return;
                 };
                 points.clear();
@@ -55,16 +55,18 @@ pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, line_c
                 }
 
                 // The fill's top edge sits under the line, so it needs little precision.
-                surface.fill_under(&points, bounds.bottom - 1, &inner, line_color, 48);
+                surface.fill_under(&points, &inner, line_color, 48, &mut scratch);
                 let half_width = (metrics.px(2) as f32 / 2.0).max(1.0);
-                surface.polyline(&points, half_width, &bounds, line_color, &mut coverage);
+                surface.polyline(&points, half_width, &bounds, line_color, &mut scratch);
             });
         });
     }
 
     if !compact && !caption.is_empty() {
         let inset = metrics.px(8);
-        let caption_bounds = RECT { left: bounds.left + inset, top: bounds.top + inset, right: bounds.right - 1, bottom: bounds.bottom - 1 };
+        // One line high, so only the strip that shows the caption draws it.
+        let top = bounds.top + inset;
+        let caption_bounds = RECT { left: bounds.left + inset, top, right: bounds.right - 1, bottom: (top + metrics.line).min(bounds.bottom - 1) };
         surface.draw_text(&caption_bounds, caption, metrics.font, theme.fore, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 }

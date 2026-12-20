@@ -7,16 +7,19 @@
 //! from these, so neither app mistakes the other for its running copy.
 
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, MSGFLT_ALLOW, PostMessageW,
-    RegisterWindowMessageW,
+    RegisterWindowMessageW, WM_CLOSE,
 };
 
 use ftm_core::settings::dev_instance;
-use ftm_core::win::{from_wide_nul, to_wide};
+use ftm_core::win::{eq_ignore_case, from_wide, from_wide_nul, open_process, to_wide};
 use ftm_core::{PRODUCT_ID, PRODUCT_NAME};
 
 /// The main window's class.
@@ -47,46 +50,64 @@ pub fn activation_message() -> u32 {
 pub struct InstanceGuard(HANDLE);
 
 impl InstanceGuard {
-    /// Takes the slot; `None` when another copy holds it.
+    /// Takes the slot; `None` when another copy is running, which has then been asked to show its
+    /// window. Owning the mutex is what counts, not that it exists: a copy that is closing, or
+    /// has started an elevated one in its place, still has it for a moment. A holder without a
+    /// window is starting or closing, so wait for it to become one or the other.
     pub fn acquire() -> Option<InstanceGuard> {
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 1, to_wide(&mutex_name()).as_ptr()) };
-        if handle.is_null() {
-            return None;
+        let name = to_wide(&mutex_name());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut guard: Option<InstanceGuard> = None;
+        loop {
+            if guard.is_none() {
+                // Null when the holder runs as someone this copy may not share objects with.
+                guard = Some(unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) }).filter(|handle| !handle.is_null()).map(InstanceGuard);
+            }
+            if guard.as_ref().is_some_and(InstanceGuard::take) {
+                return guard;
+            }
+            if activate_existing() || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            unsafe { CloseHandle(handle) };
-            return None;
-        }
-        Some(InstanceGuard(handle))
     }
 
-    /// Frees the slot (before relaunching elevated, so the elevated copy can take it).
-    pub fn release(&self) {
-        unsafe { ReleaseMutex(self.0) };
+    fn take(&self) -> bool {
+        matches!(unsafe { WaitForSingleObject(self.0, 0) }, WAIT_OBJECT_0 | WAIT_ABANDONED)
     }
+}
 
-    /// Takes the slot back after a declined elevation; false if another copy got it.
-    pub fn reacquire(&self) -> bool {
-        let status = unsafe { WaitForSingleObject(self.0, 0) };
-        status == WAIT_OBJECT_0 || status == WAIT_ABANDONED
+impl Drop for InstanceGuard {
+    // Explicitly, not by exiting: a process whose sampler thread is stuck in a driver cannot
+    // finish exiting, and would keep the name alive.
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
     }
 }
 
 /// Lets a second launch reach this window even when this copy runs elevated.
 pub fn allow_activation(hwnd: HWND) {
-    let message = activation_message();
+    allow_message(hwnd, activation_message());
+}
+
+/// Lets a registered message from unelevated programs reach this window.
+pub fn allow_message(hwnd: HWND, message: u32) {
     if message != 0 {
         unsafe { ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, std::ptr::null_mut()) };
     }
 }
 
-/// Asks the running copy to show its window.
-pub fn activate_existing() {
+/// Asks the running copy to show its window. False when no copy has one.
+pub fn activate_existing() -> bool {
     if activation_message() == 0 {
-        return;
+        return false;
     }
 
-    unsafe extern "system" fn visit(hwnd: HWND, _: LPARAM) -> i32 {
+    unsafe extern "system" fn visit(hwnd: HWND, found: LPARAM) -> i32 {
         unsafe {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
@@ -104,10 +125,100 @@ pub fn activate_existing() {
                 // This launch holds the foreground right (the user just started it); pass it on.
                 AllowSetForegroundWindow(pid);
                 PostMessageW(hwnd, activation_message(), 0, 0);
+                *(found as *mut bool) = true;
             }
         }
         1
     }
 
-    unsafe { EnumWindows(Some(visit), 0) };
+    let mut found = false;
+    unsafe { EnumWindows(Some(visit), &mut found as *mut bool as LPARAM) };
+    found
+}
+
+/// Closes every running copy of this program in the session the way Exit does, also one hidden
+/// in the tray, and waits for it. For the uninstaller: a running program cannot be deleted.
+pub fn close_running(exe_path: &str, wait: Duration) {
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
+        unsafe {
+            let mut class = [0u16; 128];
+            GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() && from_wide_nul(&class) == MAIN_CLASS {
+                (*(data as *mut Vec<(usize, u32)>)).push((hwnd as usize, pid));
+            }
+        }
+        1
+    }
+
+    let mut windows: Vec<(usize, u32)> = Vec::new();
+    unsafe { EnumWindows(Some(visit), &mut windows as *mut Vec<(usize, u32)> as LPARAM) };
+    for (hwnd, pid) in windows {
+        let process = open_process(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, pid);
+        let (mut path, mut length) = ([0u16; 1024], 1024u32);
+        if process.is_valid()
+            && unsafe { QueryFullProcessImageNameW(process.raw(), 0, path.as_mut_ptr(), &mut length) } != 0
+            && eq_ignore_case(&from_wide(&path[..length as usize]), exe_path)
+        {
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                WaitForSingleObject(process.raw(), wait.as_millis() as u32);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostQuitMessage, RegisterClassW, WM_DESTROY, WNDCLASSW};
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+        unsafe {
+            if msg == WM_DESTROY {
+                PostQuitMessage(0);
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+    }
+
+    /// Stands in for a running copy hidden in the tray: its window is never shown.
+    #[test]
+    #[ignore = "started by the test below"]
+    fn hidden_copy() {
+        unsafe {
+            let class = to_wide(MAIN_CLASS);
+            let mut info: WNDCLASSW = std::mem::zeroed();
+            info.lpfnWndProc = Some(proc);
+            info.lpszClassName = class.as_ptr();
+            RegisterClassW(&info);
+            let null = std::ptr::null_mut();
+            CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, null, null, null, null);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null, 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    #[test]
+    fn the_uninstaller_closes_a_copy_hidden_in_the_tray() {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::current_exe().expect("exe");
+        let mut copy = std::process::Command::new(&exe)
+            .args(["--exact", "instance::tests::hidden_copy", "--ignored"])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("copy");
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(copy.try_wait().expect("state").is_none(), "running");
+        close_running(r"C:\Other\FastTaskMgrRust.exe", Duration::from_secs(1));
+        assert!(copy.try_wait().expect("state").is_none(), "another program's copy is left alone");
+        close_running(&exe.to_string_lossy(), Duration::from_secs(5));
+        let ended = copy.try_wait().expect("state").is_some();
+        let _ = copy.kill();
+        assert!(ended);
+    }
 }

@@ -8,9 +8,12 @@ use std::path::PathBuf;
 /// Loaded on first use instead of at process start. Every DLL the loader has to map and
 /// initialise before `main` runs adds to the time to the first frame, and most of these are
 /// only needed for one page or one action.
-const DELAY_LOADED: [&str; 12] = [
+const DELAY_LOADED: [&str; 13] = [
     "advapi32.dll",
     "bcrypt.dll",
+    // Not for GDI itself, which the first frame needs, but for the graphics kernel calls behind
+    // it: linked directly, those pull in dxcore.dll and crypt32.dll before main runs.
+    "gdi32.dll",
     "iphlpapi.dll",
     "ole32.dll",
     "powrprof.dll",
@@ -80,6 +83,8 @@ END
     println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
     println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+    // Libraries linked directly come from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32).
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 
     for dll in DELAY_LOADED {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");

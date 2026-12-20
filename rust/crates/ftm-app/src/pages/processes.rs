@@ -1,7 +1,6 @@
 //! Processes: every process with its CPU, memory and disk activity.
 
 use std::cell::{Cell, OnceCell};
-use std::cmp::Ordering;
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -14,7 +13,7 @@ use ftm_core::proc::actions::{self, is_critical};
 use ftm_core::proc::{ProcRow, SampleOptions};
 use ftm_core::win::shell;
 
-use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, Toolbar, cmp_f64, cmp_text, common_message, has, layout_table_page, number_contains};
+use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page, number_contains, process_key};
 use crate::app::app;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
@@ -73,18 +72,17 @@ impl GridModel for ProcessesModel {
         }
     }
 
-    fn compare(a: &ProcRow, b: &ProcRow, column: usize) -> Ordering {
+    fn sort_key(row: &ProcRow, column: usize) -> SortKey<'_> {
         match column {
-            0 => a.identity.name_key.cmp(&b.identity.name_key),
-            1 => a.status.as_str().cmp(b.status.as_str()),
-            2 => cmp_f64(a.cpu_percent, b.cpu_percent),
-            3 => a.memory.cmp(&b.memory),
-            4 => cmp_f64(a.disk_bytes_per_second, b.disk_bytes_per_second),
-            5 => a.pid.cmp(&b.pid),
-            6 => a.thread_count.cmp(&b.thread_count),
-            7 => a.handle_count.cmp(&b.handle_count),
-            8 => cmp_text(a.identity.path().unwrap_or(""), b.identity.path().unwrap_or("")),
-            _ => Ordering::Equal,
+            0 => SortKey::Exact(&row.identity.name_key),
+            1 => SortKey::Exact(row.status.as_str()),
+            2 => SortKey::Real(row.cpu_percent),
+            3 => SortKey::Number(row.memory),
+            4 => SortKey::Real(row.disk_bytes_per_second),
+            5 => SortKey::Number(row.pid as u64),
+            6 => SortKey::Number(row.thread_count as u64),
+            7 => SortKey::Number(row.handle_count as u64),
+            _ => SortKey::Text(row.identity.path().unwrap_or("")),
         }
     }
 
@@ -93,7 +91,7 @@ impl GridModel for ProcessesModel {
     }
 
     fn key(row: &ProcRow) -> u64 {
-        row.pid as u64
+        process_key(row)
     }
 }
 

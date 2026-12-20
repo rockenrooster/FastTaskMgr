@@ -8,22 +8,23 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, InvalidateRect, SelectObject, SetTextColor, UpdateWindow, WHITE_BRUSH};
+use windows_sys::Win32::Graphics::Gdi::{GetDC, GetStockObject, HDC, InvalidateRect, ReleaseDC, SelectObject, SetTextColor, UpdateWindow, ValidateRect, WHITE_BRUSH};
 use windows_sys::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW,
     HDM_SETITEMW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVHITTESTINFO, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED,
     LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
-    LVM_INSERTCOLUMNW, LVM_SCROLL, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR,
+    LVM_INSERTCOLUMNW, LVM_SCROLL, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETSELECTIONMARK, LVM_SETTEXTBKCOLOR,
     LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_KEYDOWN, LVN_ODFINDITEMW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
     LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, NMLISTVIEW,
     NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, WM_MOUSELEAVE,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DELETE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DELETE};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetScrollPos, SB_HORZ, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_SETREDRAW, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
+    GetScrollPos, PostMessageW, SB_HORZ, WM_APP, WM_HSCROLL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDOWN, WM_WINDOWPOSCHANGED, WS_CHILD, WS_EX_CLIENTEDGE, WS_TABSTOP,
     WS_VISIBLE,
 };
 use windows_sys::w;
@@ -33,6 +34,9 @@ use super::theme::{ControlStyle, style_control};
 use super::win::{client_size, create_control, send, set_font, x_of, y_of};
 use crate::app::app;
 use ftm_core::win::to_wide;
+
+/// Sent by the list's own window procedure to itself.
+const WM_RESTORE_SCROLL: u32 = WM_APP + 100;
 
 pub struct Column {
     pub title: &'static str,
@@ -84,8 +88,13 @@ pub struct Table {
     // scroll position cannot be trusted as the user's intent. Track intent from real input
     // and re-assert it on refresh.
     user_horizontal_scroll: Cell<i32>,
+    // After a click the list view waits out the double-click time and then scrolls the focused
+    // row into view. When a refresh has moved the clicked row by then, the whole list would jump
+    // after it, so the row is only given the focus again once that has passed.
+    clicked: Cell<Option<Instant>>,
+    focus_due: Cell<bool>,
     widths: RefCell<Vec<i32>>,
-    /// First visible row at the last refresh, and a hash of each visible row's text.
+    /// First visible row at the last refresh, and a hash of each visible cell's text, row by row.
     painted: RefCell<(usize, Vec<u64>)>,
     text: RefCell<String>,
     wide: RefCell<Vec<u16>>,
@@ -130,6 +139,8 @@ impl Table {
             hot: Cell::new(-1),
             tracking_leave: Cell::new(false),
             user_horizontal_scroll: Cell::new(0),
+            clicked: Cell::new(None),
+            focus_due: Cell::new(false),
             widths: RefCell::new(vec![0; columns.len()]),
             painted: RefCell::new((0, Vec::new())),
             text: RefCell::new(String::new()),
@@ -213,39 +224,55 @@ impl Table {
     /// horizontal scroll where the user left it, and repaints only what changed.
     pub fn refresh(&self, source: &dyn TableSource, selected_keys: &[u64]) {
         let count = source.row_count();
-        let count_changed = count != self.count.get();
         let horizontal_scroll = self.user_horizontal_scroll.get();
-
-        // Redraw is frozen natively: nothing is invalidated when it is switched back on, so
-        // the changed rows can be repainted selectively below.
-        send(self.hwnd, WM_SETREDRAW, 0, 0);
-        if count_changed {
+        // WM_SETREDRAW is not used to hold the control's own painting back: switching it on
+        // again lays out and repaints the header and the frame, which costs more than the rows.
+        if self.count.replace(count) != count {
             // NOSCROLL: otherwise a count change scrolls the focused item into view,
             // flashing the viewport back to the first column.
             send(self.hwnd, LVM_SETITEMCOUNT, count, (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize);
-            self.count.set(count);
         }
-        self.restore_selection(source, selected_keys);
-        // Redraw must be back on before the scroll is restored: switching it on runs the
-        // list view's deferred "scroll focused item into view", which would undo the restore.
-        send(self.hwnd, WM_SETREDRAW, 1, 0);
+        let moved = self.restore_selection(source, selected_keys);
         self.restore_horizontal_scroll(horizontal_scroll);
-        self.invalidate_changed_rows(source, count_changed);
+        self.repaint_changed_cells(source, &moved);
     }
 
-    fn restore_selection(&self, source: &dyn TableSource, selected_keys: &[u64]) {
+    /// Puts the selection back on the same items. Returns the rows that gained or lost it.
+    fn restore_selection(&self, source: &dyn TableSource, selected_keys: &[u64]) -> Vec<usize> {
         let before = self.selected_rows();
         let after: Vec<usize> = if selected_keys.is_empty() { Vec::new() } else { (0..source.row_count()).filter(|row| selected_keys.contains(&source.key(*row))).collect() };
+        let settled = self.clicked.get().is_none_or(|at| at.elapsed() > Duration::from_millis(unsafe { GetDoubleClickTime() } as u64 + 100));
         // Touch the native selection only when it moved; each change invalidates rows.
         if before == after {
-            return;
+            if settled {
+                self.give_focus();
+            }
+            return Vec::new();
         }
 
+        unsafe { UpdateWindow(self.hwnd) };
         self.set_item_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
-        for (position, row) in after.iter().enumerate() {
-            // Keyboard navigation continues from the first selected row.
-            let state = if position == 0 { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_SELECTED };
-            self.set_item_state(*row, state, state);
+        for row in &after {
+            self.set_item_state(*row, LVIS_SELECTED, LVIS_SELECTED);
+        }
+        self.focus_due.set(true);
+        if settled {
+            self.give_focus();
+        }
+        // Shift+click and Shift+arrow select from the mark, which is a row index as well.
+        send(self.hwnd, LVM_SETSELECTIONMARK, 0, after.first().map_or(-1, |row| *row as isize));
+        // The caller repaints these rows, together with the others that changed.
+        unsafe { ValidateRect(self.hwnd, std::ptr::null()) };
+        let lost = before.iter().filter(|row| after.binary_search(row).is_err());
+        lost.chain(after.iter().filter(|row| before.binary_search(row).is_err())).copied().collect()
+    }
+
+    /// Keyboard navigation continues from the first selected row.
+    fn give_focus(&self) {
+        if self.focus_due.replace(false) {
+            if let Some(row) = self.first_selected() {
+                self.set_item_state(row, LVIS_FOCUSED, LVIS_FOCUSED);
+            }
         }
     }
 
@@ -254,68 +281,71 @@ impl Table {
         send(self.hwnd, LVM_SETITEMSTATE, row, &item as *const LVITEMW as isize);
     }
 
-    /// Selects the row with `key` and scrolls it into view. False when it is not listed.
-    pub fn select_key(&self, source: &dyn TableSource, key: u64) -> bool {
-        let Some(row) = (0..source.row_count()).find(|row| source.key(*row) == key) else {
-            return false;
-        };
+    /// Selects one row and scrolls it into view.
+    pub fn select_row(&self, row: usize) {
         self.set_item_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
         self.set_item_state(row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        send(self.hwnd, LVM_SETSELECTIONMARK, 0, row as isize);
         send(self.hwnd, LVM_ENSUREVISIBLE, row, 0);
         self.user_horizontal_scroll.set(self.horizontal_scroll());
-        true
     }
 
-    fn row_hash(&self, source: &dyn TableSource, row: usize) -> u64 {
+    fn hash_cells(&self, source: &dyn TableSource, row: usize, hashes: &mut Vec<u64>) {
         let mut text = self.text.borrow_mut();
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
         for column in 0..self.columns.len() {
             text.clear();
             source.cell(row, column, &mut text);
-            for byte in text.bytes() {
-                hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            hash = (hash ^ 0xFF).wrapping_mul(0x0000_0100_0000_01b3); // cell separator
+            hashes.push(text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3)));
         }
-        hash
     }
 
-    fn invalidate_changed_rows(&self, source: &dyn TableSource, count_changed: bool) {
-        let count = source.row_count();
+    /// Repaints the cells whose text changed since the last refresh, and the rows in `moved`
+    /// whole (their background changed).
+    fn repaint_changed_cells(&self, source: &dyn TableSource, moved: &[usize]) {
+        let columns = self.columns.len();
         let top = send(self.hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
         let per_page = send(self.hwnd, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize;
-        let end = count.min(top + per_page + 2);
-        let hashes: Vec<u64> = (top..end).map(|row| self.row_hash(source, row)).collect();
-        let (previous_top, previous) = self.painted.replace((top, hashes.clone()));
+        let end = source.row_count().min(top + per_page + 2).max(top);
+        let mut hashes = Vec::with_capacity((end - top) * columns);
+        (top..end).for_each(|row| self.hash_cells(source, row, &mut hashes));
 
-        if count_changed {
+        // Rows to draw, each with a bit set for every cell that is still right.
+        let changes: Option<Vec<(usize, u64)>> = {
+            let painted = self.painted.borrow();
+            // Not comparable when the list moved under the window, or rows appeared or went away at its end.
+            (painted.0 == top && painted.1.len() == hashes.len()).then(|| {
+                let every = u64::MAX >> (64 - columns);
+                let rows = painted.1.chunks_exact(columns).zip(hashes.chunks_exact(columns)).enumerate();
+                rows.map(|(index, (before, now))| (top + index, before.iter().zip(now).enumerate().fold(0, |bits, (column, (a, b))| bits | ((a == b) as u64) << column)))
+                    .map(|(row, same)| (row, if moved.contains(&row) { 0 } else { same }))
+                    .filter(|(_, same)| *same != every)
+                    .collect()
+            })
+        };
+        self.painted.replace((top, hashes));
+        let Some(changes) = changes else {
             unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
             return;
-        }
-
-        // The list view repaints every row inside the bounding box of its update region, so
-        // scattered changes would drag in every row between them. Paint each run of changed
-        // rows on its own, after flushing whatever the control invalidated itself.
-        unsafe { UpdateWindow(self.hwnd) };
-        let changed = |row: usize| {
-            let before = row.checked_sub(previous_top).and_then(|offset| previous.get(offset));
-            before != Some(&hashes[row - top])
         };
-        let mut run_start: Option<usize> = None;
-        for row in top..=end {
-            if row < end && changed(row) {
-                run_start.get_or_insert(row);
-                continue;
-            }
-            if let Some(start) = run_start.take() {
-                if let (Some(first), Some(last)) = (self.row_rect(start), self.row_rect(row - 1)) {
-                    let bounds = RECT { left: first.left.min(last.left), top: first.top, right: first.right.max(last.right), bottom: last.bottom };
-                    unsafe {
-                        InvalidateRect(self.hwnd, &bounds, 0);
-                        UpdateWindow(self.hwnd);
-                    }
-                }
-            }
+
+        // What the control invalidated itself comes first. The changed cells then go straight
+        // to the window: a paint through the control costs as much as three rows before it
+        // draws one. A cell is a single opaque text call, so nothing flickers.
+        unsafe { UpdateWindow(self.hwnd) };
+        if changes.is_empty() {
+            return;
+        }
+        self.read_widths();
+        let hdc = unsafe { GetDC(self.hwnd) };
+        for (row, same) in changes {
+            self.draw_row(hdc, row, source, same);
+        }
+        unsafe { ReleaseDC(self.hwnd, hdc) };
+    }
+
+    fn read_widths(&self) {
+        for (index, width) in self.widths.borrow_mut().iter_mut().enumerate() {
+            *width = send(self.hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
         }
     }
 
@@ -326,7 +356,8 @@ impl Table {
 
     fn invalidate_row(&self, row: i32) {
         if row >= 0 {
-            if let Some(bounds) = self.row_rect(row as usize) {
+            if let Some(mut bounds) = self.row_rect(row as usize) {
+                bounds.bottom -= 1; // with the grid line the control would paint the row below too
                 unsafe { InvalidateRect(self.hwnd, &bounds, 0) };
             }
         }
@@ -407,28 +438,24 @@ impl Table {
     fn custom_draw(&self, draw: &NMCUSTOMDRAW, source: &dyn TableSource) -> LRESULT {
         match draw.dwDrawStage {
             CDDS_PREPAINT => {
-                let mut widths = self.widths.borrow_mut();
-                for (index, width) in widths.iter_mut().enumerate() {
-                    *width = send(self.hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
-                }
+                self.read_widths();
                 CDRF_NOTIFYITEMDRAW as LRESULT
             }
             CDDS_ITEMPREPAINT => {
-                crate::dev::time("table_row", || self.draw_row(draw, source));
+                crate::dev::time("table_row", || self.draw_row(draw.hdc, draw.dwItemSpec, source, 0));
                 CDRF_SKIPDEFAULT as LRESULT
             }
             _ => CDRF_DODEFAULT as LRESULT,
         }
     }
 
-    fn draw_row(&self, draw: &NMCUSTOMDRAW, source: &dyn TableSource) {
-        let row = draw.dwItemSpec;
+    /// Draws a row, except for the cells with a bit in `skip`.
+    fn draw_row(&self, hdc: HDC, row: usize, source: &dyn TableSource, skip: u64) {
         let Some(bounds) = self.row_rect(row) else {
             return;
         };
         let theme = app().theme.get();
         let metrics = app().metrics.get();
-        let hdc = draw.hdc;
         let selected = send(self.hwnd, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
         let back = if selected {
             theme.highlight
@@ -453,18 +480,20 @@ impl Table {
         let mut wide = self.wide.borrow_mut();
         let mut left = bounds.left;
         for (column, width) in widths.iter().copied().enumerate() {
-            if left + width > 0 && left < client_width && width > 0 {
+            if skip >> column & 1 == 0 && left + width > 0 && left < client_width && width > 0 {
                 text.clear();
                 if in_range {
                     source.cell(row, column, &mut text);
                 }
                 wide.clear();
-                // A line break would otherwise draw as a box; show the first line.
-                wide.extend(text.encode_utf16().take_while(|unit| *unit != b'\r' as u16 && *unit != b'\n' as u16));
+                let available = width - 1 - text_inset - right_padding;
+                // A line break would otherwise draw as a box; show the first line, and no more
+                // of it than can fit: command lines run to thousands of characters.
+                let most = available.max(0) as usize + 1;
+                wide.extend(text.encode_utf16().take_while(|unit| *unit != b'\r' as u16 && *unit != b'\n' as u16).take(most));
 
                 // The bottom pixel row and the right pixel column are the grid.
                 let cell = RECT { left, top: bounds.top, right: left + width - 1, bottom: bounds.bottom - 1 };
-                let available = width - 1 - text_inset - right_padding;
                 // No glyph of the UI font is wider than a line is tall, so short text is
                 // known to fit without measuring it.
                 if wide.len() as i32 * metrics.line > available && wide_width(hdc, &wide) > available {
@@ -553,6 +582,15 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
                     TrackMouseEvent(&mut track);
                 }
             }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                table.focus_due.set(false);
+                table.clicked.set(Some(Instant::now()));
+            }
+            WM_KEYDOWN => table.give_focus(),
+            WM_RESTORE_SCROLL => {
+                table.restore_horizontal_scroll(table.user_horizontal_scroll.get());
+                return 0;
+            }
             WM_MOUSELEAVE => {
                 table.tracking_leave.set(false);
                 table.set_hot(-1);
@@ -564,8 +602,14 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
         }
 
         let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-        if matches!(msg, WM_HSCROLL | WM_MOUSEHWHEEL | WM_KEYDOWN) {
-            table.user_horizontal_scroll.set(table.horizontal_scroll());
+        match msg {
+            WM_HSCROLL | WM_MOUSEHWHEEL | WM_KEYDOWN => table.user_horizontal_scroll.set(table.horizontal_scroll()),
+            // A window wide enough for every column (maximized, say) resets the position. The list
+            // view is still working out its scroll range here, so put it back right after.
+            WM_WINDOWPOSCHANGED if table.user_horizontal_scroll.get() > 0 => {
+                PostMessageW(hwnd, WM_RESTORE_SCROLL, 0, 0);
+            }
+            _ => {}
         }
         result
     }

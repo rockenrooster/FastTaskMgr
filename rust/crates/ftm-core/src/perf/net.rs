@@ -1,8 +1,7 @@
 //! Network adapters and their throughput.
 //!
-//! The adapter list changes rarely but a full enumeration costs milliseconds on machines
-//! with many virtual adapters, so it is cached and refreshed on an interval and on change
-//! notifications. Byte counters are re-read every tick.
+//! The adapter list changes rarely, so it is cached and refreshed on an interval and on
+//! change notifications. Byte counters are re-read every tick.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -10,17 +9,17 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIfEntry2, IF_TYPE_ETHERNET_CSMACD,
-    IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
-    NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+    FreeMibTable, GetIfEntry2, GetIpInterfaceEntry, GetUnicastIpAddressTable, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, MIB_IF_ROW2,
+    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE, NotifyIpInterfaceChange,
+    NotifyUnicastIpAddressChange,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC};
 
 use super::NetSample;
-use crate::win::{contains_folded, fold_case, from_wide_ptr};
+use crate::win::{contains_folded, fold_case, from_wide_nul};
 
 const ADAPTER_REFRESH: Duration = Duration::from_secs(15);
 const IF_TYPE_FASTETHER: u32 = 62;
@@ -44,6 +43,8 @@ unsafe extern "system" fn on_address_change(_context: *const c_void, _row: *cons
 
 struct Adapter {
     luid: u64,
+    /// The interface's metric (Windows prefers the lowest) and index.
+    order: (u32, u32),
     key: String,
     /// "Wi-Fi" or "Ethernet".
     kind: &'static str,
@@ -124,76 +125,68 @@ impl NetSampler {
     }
 }
 
+/// The shown adapters, each with its first IPv4 address.
+///
+/// Addresses first (a handful), then one query per interface that has one. The documented
+/// alternative, GetAdaptersAddresses, returns the same facts but also collects DHCP and DNS
+/// settings nobody asked for: that loads four more DLLs, waits for the DHCP client service and
+/// takes several times longer.
 fn enumerate_adapters() -> Option<Vec<Adapter>> {
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut size = 16 * 1024u32;
-    let mut buffer: Vec<u64> = Vec::new();
-    for _ in 0..4 {
-        buffer = vec![0u64; (size as usize).div_ceil(8)];
-        let status = unsafe { GetAdaptersAddresses(AF_INET as u32, flags, std::ptr::null(), buffer.as_mut_ptr().cast(), &mut size) };
-        if status == 0 {
-            break;
-        }
-        if status != ERROR_BUFFER_OVERFLOW {
-            return None;
-        }
-        buffer.clear();
-    }
-    if buffer.is_empty() {
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    if unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) } != 0 || table.is_null() {
         return None;
     }
 
-    let mut adapters = Vec::new();
-    let mut current = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    // SAFETY: the list was written by the system into `buffer`, which outlives the walk;
-    // every pointer in it leads into the same buffer.
-    unsafe {
-        while !current.is_null() {
-            let adapter = &*current;
-            current = adapter.Next;
-
-            let friendly_name = from_wide_ptr(adapter.FriendlyName);
-            let description = from_wide_ptr(adapter.Description);
-            let ip_address = first_ipv4(adapter);
-            if !is_visible(adapter.OperStatus == IfOperStatusUp, adapter.IfType, &ip_address, &friendly_name, &description) {
-                continue;
-            }
-
-            let id = std::ffi::CStr::from_ptr(adapter.AdapterName.cast()).to_string_lossy().into_owned();
-            adapters.push(Adapter {
-                luid: adapter.Luid.Value,
-                key: format!("net:{id}"),
-                kind: if adapter.IfType == IF_TYPE_IEEE80211 { "Wi-Fi" } else { "Ethernet" },
-                friendly_name,
-                ip_address,
-                link_speed: if adapter.ReceiveLinkSpeed == u64::MAX { 0 } else { adapter.ReceiveLinkSpeed },
-            });
+    let mut adapters: Vec<Adapter> = Vec::new();
+    // SAFETY: the system returned NumEntries rows, which stay valid until FreeMibTable.
+    let addresses = unsafe { std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(), (*table).NumEntries as usize) };
+    for address in addresses {
+        // SAFETY: an AF_INET table holds IPv4 addresses; the LUID is plain data either way.
+        let (bytes, luid) = unsafe { (address.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(), address.InterfaceLuid.Value) };
+        if bytes[0] == 127 || adapters.iter().any(|known| known.luid == luid) {
+            continue;
         }
+
+        let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+        row.InterfaceLuid.Value = luid;
+        if unsafe { GetIfEntry2(&mut row) } != 0 {
+            continue; // removed in between
+        }
+
+        let ip_address = format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]);
+        let (friendly_name, description) = (from_wide_nul(&row.Alias), from_wide_nul(&row.Description));
+        if !is_visible(row.OperStatus == IfOperStatusUp, row.Type, &ip_address, &friendly_name, &description) {
+            continue;
+        }
+
+        // In the order Windows prefers them, as GetAdaptersAddresses lists them. The table's own
+        // order is not documented.
+        let order = (interface_metric(luid), address.InterfaceIndex);
+        let position = adapters.partition_point(|known| known.order < order);
+        let (guid, tail) = (row.InterfaceGuid, row.InterfaceGuid.data4);
+        adapters.insert(position, Adapter {
+            luid,
+            order,
+            // The adapter name the system uses: the interface's GUID in braces, upper case.
+            key: format!(
+                "net:{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+                guid.data1, guid.data2, guid.data3, tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7]
+            ),
+            kind: if row.Type == IF_TYPE_IEEE80211 { "Wi-Fi" } else { "Ethernet" },
+            friendly_name,
+            ip_address,
+            link_speed: if row.ReceiveLinkSpeed == u64::MAX { 0 } else { row.ReceiveLinkSpeed },
+        });
     }
+    unsafe { FreeMibTable(table.cast()) };
     Some(adapters)
 }
 
-unsafe fn first_ipv4(adapter: &IP_ADAPTER_ADDRESSES_LH) -> String {
-    let mut unicast = adapter.FirstUnicastAddress;
-    // SAFETY: see enumerate_adapters; the caller keeps the buffer alive.
-    unsafe {
-        while !unicast.is_null() {
-            let address = &*unicast;
-            unicast = address.Next;
-            let socket = address.Address.lpSockaddr;
-            if socket.is_null() || address.Address.iSockaddrLength < 8 || (*socket).sa_family != AF_INET {
-                continue;
-            }
-
-            // sockaddr_in: family (2), port (2), then the four address bytes.
-            let bytes = std::slice::from_raw_parts(socket.cast::<u8>(), 8);
-            if bytes[4] == 127 {
-                continue;
-            }
-            return format!("{}.{}.{}.{}", bytes[4], bytes[5], bytes[6], bytes[7]);
-        }
-    }
-    String::new()
+fn interface_metric(luid: u64) -> u32 {
+    let mut row: MIB_IPINTERFACE_ROW = unsafe { std::mem::zeroed() };
+    row.Family = AF_INET;
+    row.InterfaceLuid.Value = luid;
+    if unsafe { GetIpInterfaceEntry(&mut row) } == 0 { row.Metric } else { u32::MAX }
 }
 
 fn is_visible(up: bool, interface_type: u32, ip_address: &str, name: &str, description: &str) -> bool {

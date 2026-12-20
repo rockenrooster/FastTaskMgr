@@ -58,7 +58,8 @@ unsafe impl Send for PerfQuery {}
 
 /// One collection: the timestamp shared by every instance and the raw instance values.
 pub struct Collection<'a> {
-    /// System time of the collection in 100 ns units; the denominator for timer counters.
+    /// Performance-counter time of the collection in 100 ns units; the denominator for timer
+    /// counters. (The header's wall-clock time would jump with clock corrections.)
     pub time_100ns: i64,
     data: &'a [u8],
 }
@@ -82,11 +83,11 @@ impl PerfQuery {
         bytes[4..6].copy_from_slice(&set.data2.to_le_bytes());
         bytes[6..8].copy_from_slice(&set.data3.to_le_bytes());
         bytes[8..16].copy_from_slice(&set.data4);
-        bytes[20..24].copy_from_slice(&((IDENTIFIER_SIZE + 4) as u32).to_le_bytes()); // Size
+        bytes[20..24].copy_from_slice(&((IDENTIFIER_SIZE + 8) as u32).to_le_bytes()); // Size, a multiple of eight
         bytes[24..28].copy_from_slice(&counter_id.to_le_bytes());
         bytes[28..32].copy_from_slice(&EVERY_INSTANCE.to_le_bytes());
         bytes[IDENTIFIER_SIZE] = b'*';
-        let status = unsafe { PerfAddCounters(query.handle, identifier.as_mut_ptr().cast(), (IDENTIFIER_SIZE + 4) as u32) };
+        let status = unsafe { PerfAddCounters(query.handle, identifier.as_mut_ptr().cast(), (IDENTIFIER_SIZE + 8) as u32) };
         let identifier_status = u32_at(bytes, 16).unwrap_or(1);
         (status == 0 && identifier_status == 0).then_some(query)
     }
@@ -101,7 +102,8 @@ impl PerfQuery {
             if status == 0 {
                 // SAFETY: the system wrote `actual` bytes, clamped to the block's size.
                 let data = unsafe { std::slice::from_raw_parts(self.block.as_ptr().cast::<u8>(), (actual.min(capacity)) as usize) };
-                return Some(Collection { time_100ns: u64_at(data, 16)? as i64, data });
+                let (stamp, frequency) = (u64_at(data, 8)?, u64_at(data, 24)?.max(1));
+                return Some(Collection { time_100ns: (stamp as u128 * 10_000_000 / frequency as u128) as i64, data });
             }
 
             if (status == ERROR_NOT_ENOUGH_MEMORY || status == ERROR_INSUFFICIENT_BUFFER) && actual > capacity {

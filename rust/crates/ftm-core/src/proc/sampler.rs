@@ -29,6 +29,10 @@ const FILE_INFO_CACHE_LIMIT: usize = 2048;
 // process on every Details tick. Changes made through the affinity dialog invalidate it.
 const AFFINITY_REFRESH: Duration = Duration::from_secs(5);
 
+// The kernel's CPU times advance in steps of 15.6 ms, so over a short window one step reads as
+// a spike. A refresh this soon after the last measurement keeps the rates it had.
+const MIN_RATE_SECONDS: f64 = 0.25;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProcStatus {
     Running,
@@ -49,7 +53,8 @@ impl ProcStatus {
 /// Facts read through a process handle. Blank for protected or elevated targets.
 #[derive(Debug, Default)]
 pub struct ProcDetails {
-    pub user: Option<String>,
+    /// SID of the account, for [`FactReader`] to name; empty when the token cannot be read.
+    sid: Vec<u8>,
     pub architecture: &'static str,
     pub command_line: String,
 }
@@ -72,6 +77,7 @@ pub struct ProcIdentity {
     pub name_key: String,
     path: OnceLock<Option<String>>,
     details: OnceLock<ProcDetails>,
+    user: OnceLock<Option<String>>,
     file_info: OnceLock<Arc<FileInfo>>,
     affinity: AtomicU64,
     affinity_known: AtomicBool,
@@ -87,6 +93,7 @@ impl ProcIdentity {
             name,
             path: OnceLock::new(),
             details: OnceLock::new(),
+            user: OnceLock::new(),
             file_info: OnceLock::new(),
             affinity: AtomicU64::new(0),
             affinity_known: AtomicBool::new(false),
@@ -103,7 +110,7 @@ impl ProcIdentity {
     }
 
     pub fn user(&self) -> Option<&str> {
-        self.details.get().and_then(|details| details.user.as_deref())
+        self.user.get().and_then(|user| user.as_deref())
     }
 
     pub fn architecture(&self) -> &str {
@@ -200,17 +207,22 @@ pub struct SampleOptions {
 
 struct Entry {
     identity: Arc<ProcIdentity>,
+    /// Counters at the last measurement, and the rates it gave.
     cpu_time: u64,
     io_bytes: u64,
+    cpu_percent: f64,
+    disk_bytes_per_second: f64,
     /// Generation of the last sample that contained this process.
     seen: u64,
     affinity_due: Option<Instant>,
+    facts_requested: bool,
 }
 
-/// Caches shared by every lookup. Kept separate from the entry map so both can be borrowed
-/// while iterating the snapshot.
+/// Reads the facts that can block: account names (a domain controller may have to answer) and
+/// version resources (the file can be on a share whose server is gone, which takes minutes to
+/// fail). An app showing live data gives it a thread of its own.
 #[derive(Default)]
-struct Caches {
+pub struct FactReader {
     file_info: HashMap<String, Arc<FileInfo>>,
     // A handful of accounts own every process; LookupAccountSid is an LSA round trip, so
     // each SID is resolved once.
@@ -221,10 +233,13 @@ pub struct ProcessSampler {
     snapshot: Snapshot,
     // Keyed by PID plus create time, so a recycled PID never inherits stale counters.
     entries: HashMap<(u32, i64), Entry>,
-    caches: Caches,
+    /// Processes whose facts are still to be read, and who reads them: this sampler, or the
+    /// caller through [`ProcessSampler::take_unread`].
+    unread: Vec<Arc<ProcIdentity>>,
+    reader: Option<FactReader>,
     hung: Vec<u32>,
     generation: u64,
-    last_sample: Option<Instant>,
+    last_measured: Option<Instant>,
     processor_count: u32,
 }
 
@@ -239,58 +254,83 @@ impl ProcessSampler {
         Self {
             snapshot: Snapshot::new(),
             entries: HashMap::with_capacity(512),
-            caches: Caches::default(),
+            unread: Vec::new(),
+            reader: Some(FactReader::default()),
             hung: Vec::new(),
             generation: 0,
-            last_sample: None,
+            last_measured: None,
             processor_count: logical_processor_count(),
         }
     }
 
-    /// Samples every process into `rows` (cleared first; its allocation is reused).
-    pub fn sample(&mut self, options: SampleOptions, rows: &mut Vec<ProcRow>) {
+    /// A sampler that never waits for a file or an account lookup: the caller passes what
+    /// [`ProcessSampler::take_unread`] returns to a [`FactReader`] on another thread.
+    pub fn with_unread_facts() -> Self {
+        Self { reader: None, ..Self::new() }
+    }
+
+    /// Processes whose account name and file description are to be read.
+    pub fn take_unread(&mut self) -> Vec<Arc<ProcIdentity>> {
+        std::mem::take(&mut self.unread)
+    }
+
+    fn read_facts(&mut self) -> bool {
+        let Some(reader) = &mut self.reader else {
+            return false;
+        };
+        self.unread.drain(..).fold(false, |changed, identity| reader.read(&identity) | changed)
+    }
+
+    /// Samples every process into `rows` (cleared first; its allocation is reused). Returns
+    /// false, with no rows, when the system gave no snapshot.
+    pub fn sample(&mut self, options: SampleOptions, rows: &mut Vec<ProcRow>) -> bool {
         rows.clear();
+        // Taken next to the call that reads the counters: the window pass after it can stall.
+        let now = Instant::now();
         if !self.snapshot.read() {
-            return;
+            return false;
         }
 
         query_hung_processes(&mut self.hung);
-        let now = Instant::now();
-        let elapsed = self.last_sample.map_or(0.0, |last| (now - last).as_secs_f64().max(0.001));
-        self.last_sample = Some(now);
+        let first = self.last_measured.is_none();
+        let elapsed = self.last_measured.map_or(0.0, |last| (now - last).as_secs_f64());
+        let measure = first || elapsed >= MIN_RATE_SECONDS;
+        if measure {
+            self.last_measured = Some(now);
+        }
         // All logical processors, not this process's own affinity, or every percentage
         // would be inflated when the app runs with restricted affinity.
         let cpu_capacity = elapsed * 10_000_000.0 * self.processor_count as f64;
         self.generation += 1;
         let generation = self.generation;
 
-        let Self { snapshot, entries, caches, hung, .. } = self;
+        let Self { snapshot, entries, unread, hung, .. } = self;
         for raw in snapshot.processes() {
             let entry = entries.entry((raw.pid, raw.create_time)).or_insert_with(|| Entry {
                 identity: Arc::new(ProcIdentity::new(&raw)),
-                cpu_time: raw.cpu_time,
-                io_bytes: raw.io_bytes,
+                // A process that started since the last measurement did all of it since then;
+                // of the first sample's processes only the totals are known.
+                cpu_time: if first { raw.cpu_time } else { 0 },
+                io_bytes: if first { raw.io_bytes } else { 0 },
+                cpu_percent: 0.0,
+                disk_bytes_per_second: 0.0,
                 seen: 0,
                 affinity_due: None,
+                facts_requested: false,
             });
 
-            let mut cpu_percent = 0.0;
-            let mut disk_bytes_per_second = 0.0;
-            // Rates need the previous sample of this same process.
-            if elapsed > 0.0 && entry.seen + 1 == generation {
-                if raw.cpu_time >= entry.cpu_time {
-                    cpu_percent = ((raw.cpu_time - entry.cpu_time) as f64 / cpu_capacity * 100.0).min(100.0);
+            if measure {
+                if !first {
+                    entry.cpu_percent = (raw.cpu_time.saturating_sub(entry.cpu_time) as f64 / cpu_capacity * 100.0).min(100.0);
+                    entry.disk_bytes_per_second = raw.io_bytes.saturating_sub(entry.io_bytes) as f64 / elapsed;
                 }
-                if raw.io_bytes >= entry.io_bytes {
-                    disk_bytes_per_second = (raw.io_bytes - entry.io_bytes) as f64 / elapsed;
-                }
+                entry.cpu_time = raw.cpu_time;
+                entry.io_bytes = raw.io_bytes;
             }
-            entry.cpu_time = raw.cpu_time;
-            entry.io_bytes = raw.io_bytes;
             entry.seen = generation;
 
             if options.resolve {
-                resolve(entry, options.details, now, caches);
+                resolve(entry, options.details, now, unread);
             }
 
             let status = if raw.suspended {
@@ -312,8 +352,8 @@ impl ProcessSampler {
                 working_set: raw.working_set,
                 private_working_set: raw.private_working_set,
                 private_bytes: raw.private_bytes,
-                cpu_percent,
-                disk_bytes_per_second,
+                cpu_percent: entry.cpu_percent,
+                disk_bytes_per_second: entry.disk_bytes_per_second,
                 status,
                 base_priority: raw.base_priority,
                 create_time: raw.create_time,
@@ -323,6 +363,13 @@ impl ProcessSampler {
         if entries.len() > rows.len() {
             entries.retain(|_, entry| entry.seen == generation);
         }
+        self.read_facts();
+        true
+    }
+
+    /// Gives the snapshot buffer back while no page shows processes.
+    pub fn release_buffer(&mut self) {
+        self.snapshot.release();
     }
 
     /// Resolves whatever [`SampleOptions::resolve`] would have, for every known process.
@@ -332,9 +379,9 @@ impl ProcessSampler {
         let now = Instant::now();
         let mut changed = false;
         for entry in self.entries.values_mut() {
-            changed |= resolve(entry, details, now, &mut self.caches);
+            changed |= resolve(entry, details, now, &mut self.unread);
         }
-        changed
+        self.read_facts() | changed
     }
 
     /// Makes the next detailed sample re-read the processor affinity of `pid`.
@@ -355,7 +402,7 @@ impl ProcessSampler {
 }
 
 /// Fills the lazy identity fields that are due. Returns true when anything changed.
-fn resolve(entry: &mut Entry, details: bool, now: Instant, caches: &mut Caches) -> bool {
+fn resolve(entry: &mut Entry, details: bool, now: Instant, unread: &mut Vec<Arc<ProcIdentity>>) -> bool {
     let identity = &entry.identity;
     let need_path = identity.path.get().is_none();
     let need_details = details && identity.details.get().is_none();
@@ -368,7 +415,7 @@ fn resolve(entry: &mut Entry, details: bool, now: Instant, caches: &mut Caches) 
             let _ = identity.path.set(None);
         }
         if need_details {
-            let _ = identity.details.set(ProcDetails { user: None, architecture: native_architecture(), command_line: String::new() });
+            let _ = identity.details.set(ProcDetails { sid: Vec::new(), architecture: native_architecture(), command_line: String::new() });
         }
         return false;
     }
@@ -381,7 +428,7 @@ fn resolve(entry: &mut Entry, details: bool, now: Instant, caches: &mut Caches) 
 
         if need_details {
             let details = ProcDetails {
-                user: query_user_name(&process, caches),
+                sid: query_user_sid(&process).unwrap_or_default(),
                 architecture: query_architecture(&process),
                 command_line: query_command_line(&process).unwrap_or_default(),
             };
@@ -401,16 +448,29 @@ fn resolve(entry: &mut Entry, details: bool, now: Instant, caches: &mut Caches) 
         }
     }
 
-    if details && identity.file_info.get().is_none() {
-        if let Some(path) = identity.path().filter(|path| !path.is_empty()) {
-            changed |= identity.file_info.set(caches.file_info_for(path)).is_ok();
-        }
+    if details && !std::mem::replace(&mut entry.facts_requested, true) {
+        unread.push(Arc::clone(identity));
     }
 
     changed
 }
 
-impl Caches {
+impl FactReader {
+    /// Fills in the account name and file description. Returns true when anything was new.
+    pub fn read(&mut self, identity: &ProcIdentity) -> bool {
+        let mut changed = false;
+        if identity.user.get().is_none() {
+            let sid = identity.details.get().map_or(&[][..], |details| &details.sid);
+            changed |= identity.user.set(self.account_name(sid)).is_ok();
+        }
+        if identity.file_info.get().is_none() {
+            if let Some(path) = identity.path().filter(|path| !path.is_empty()) {
+                changed |= identity.file_info.set(self.file_info_for(path)).is_ok();
+            }
+        }
+        changed
+    }
+
     fn file_info_for(&mut self, path: &str) -> Arc<FileInfo> {
         let key = path.to_lowercase();
         if let Some(info) = self.file_info.get(&key) {
@@ -425,6 +485,32 @@ impl Caches {
         }
         self.file_info.insert(key, Arc::clone(&info));
         info
+    }
+
+    fn account_name(&mut self, sid: &[u8]) -> Option<String> {
+        if sid.is_empty() {
+            return None;
+        }
+        if let Some(account) = self.accounts.get(sid) {
+            return Some(account.clone());
+        }
+
+        let mut name = [0u16; 256];
+        let mut domain = [0u16; 256];
+        let mut name_length = name.len() as u32;
+        let mut domain_length = domain.len() as u32;
+        let mut kind = 0;
+        // SAFETY: the bytes are a SID the system returned, copied whole.
+        if unsafe { LookupAccountSidW(std::ptr::null(), sid.as_ptr() as *mut c_void, name.as_mut_ptr(), &mut name_length, domain.as_mut_ptr(), &mut domain_length, &mut kind) } == 0 {
+            // Not cached: lookups can fail transiently (a domain controller out of reach).
+            return None;
+        }
+
+        let name = from_wide_nul(&name);
+        let domain = from_wide_nul(&domain);
+        let account = if domain.is_empty() { name } else { format!("{domain}\\{name}") };
+        self.accounts.insert(sid.to_vec(), account.clone());
+        Some(account)
     }
 }
 
@@ -513,7 +599,7 @@ fn query_command_line(process: &Handle) -> Option<String> {
     Some(from_wide(&units))
 }
 
-fn query_user_name(process: &Handle, caches: &mut Caches) -> Option<String> {
+fn query_user_sid(process: &Handle) -> Option<Vec<u8>> {
     if !process.is_valid() {
         return None;
     }
@@ -546,26 +632,7 @@ fn query_user_name(process: &Handle, caches: &mut Caches) -> Option<String> {
         return None;
     }
     // SAFETY: GetLengthSid reported the size of the SID the system just wrote.
-    let sid_bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_length) }.to_vec();
-    if let Some(account) = caches.accounts.get(&sid_bytes) {
-        return Some(account.clone());
-    }
-
-    let mut name = [0u16; 256];
-    let mut domain = [0u16; 256];
-    let mut name_length = name.len() as u32;
-    let mut domain_length = domain.len() as u32;
-    let mut kind = 0;
-    if unsafe { LookupAccountSidW(std::ptr::null(), sid, name.as_mut_ptr(), &mut name_length, domain.as_mut_ptr(), &mut domain_length, &mut kind) } == 0 {
-        // Not cached: lookups can fail transiently (a domain controller out of reach).
-        return None;
-    }
-
-    let name = from_wide_nul(&name);
-    let domain = from_wide_nul(&domain);
-    let account = if domain.is_empty() { name } else { format!("{domain}\\{name}") };
-    caches.accounts.insert(sid_bytes, account.clone());
-    Some(account)
+    Some(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_length) }.to_vec())
 }
 
 /// One EnumWindows pass finds every process with a hung top-level window, instead of a
@@ -606,7 +673,7 @@ mod tests {
         // Burn a little CPU so the delta is non-trivial.
         let start = Instant::now();
         let mut spin = 0u64;
-        while start.elapsed() < Duration::from_millis(120) {
+        while start.elapsed() < Duration::from_millis(300) {
             spin = spin.wrapping_mul(31).wrapping_add(7);
         }
         std::hint::black_box(spin);

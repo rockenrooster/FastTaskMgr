@@ -2,7 +2,6 @@
 //! affinity, description, company and command line.
 
 use std::cell::{Cell, OnceCell};
-use std::cmp::Ordering;
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -18,7 +17,7 @@ use ftm_core::proc::actions::{self, PRIORITY_NAMES, is_critical, priority_class}
 use ftm_core::proc::{ProcRow, SampleOptions, push_priority_name};
 use ftm_core::win::{shell, to_wide};
 
-use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, TOOLBAR_HEIGHT, TOOLBAR_PADDING, BUTTON_HEIGHT, Toolbar, cmp_f64, cmp_text, common_message, has, number_contains};
+use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, TOOLBAR_HEIGHT, TOOLBAR_PADDING, BUTTON_HEIGHT, SortKey, Toolbar, common_message, has, number_contains, process_key};
 use crate::app::app;
 use crate::dialogs::affinity;
 use crate::ui::button::{self, ButtonKind};
@@ -96,26 +95,25 @@ impl GridModel for DetailsModel {
         }
     }
 
-    fn compare(a: &ProcRow, b: &ProcRow, column: usize) -> Ordering {
-        let (x, y) = (&a.identity, &b.identity);
+    fn sort_key(row: &ProcRow, column: usize) -> SortKey<'_> {
+        let identity = &row.identity;
         match column {
-            0 => x.name_key.cmp(&y.name_key),
-            1 => a.pid.cmp(&b.pid),
-            2 => a.status.as_str().cmp(b.status.as_str()),
-            3 => cmp_text(x.user().unwrap_or(""), y.user().unwrap_or("")),
-            4 => cmp_f64(a.cpu_percent, b.cpu_percent),
-            5 => a.memory.cmp(&b.memory),
-            6 => a.working_set.cmp(&b.working_set),
-            7 => a.private_working_set.cmp(&b.private_working_set),
-            8 => a.private_bytes.cmp(&b.private_bytes),
-            9 => x.architecture().cmp(y.architecture()),
-            10 => a.base_priority.cmp(&b.base_priority),
-            11 => x.affinity().cmp(&y.affinity()),
-            12 => cmp_text(x.description(), y.description()),
-            13 => cmp_text(x.company(), y.company()),
-            14 => cmp_text(x.command_line(), y.command_line()),
-            15 => cmp_text(x.path().unwrap_or(""), y.path().unwrap_or("")),
-            _ => Ordering::Equal,
+            0 => SortKey::Exact(&identity.name_key),
+            1 => SortKey::Number(row.pid as u64),
+            2 => SortKey::Exact(row.status.as_str()),
+            3 => SortKey::Text(identity.user().unwrap_or("")),
+            4 => SortKey::Real(row.cpu_percent),
+            5 => SortKey::Number(row.memory),
+            6 => SortKey::Number(row.working_set),
+            7 => SortKey::Number(row.private_working_set),
+            8 => SortKey::Number(row.private_bytes),
+            9 => SortKey::Exact(identity.architecture()),
+            10 => SortKey::Number(row.base_priority.max(0) as u64),
+            11 => SortKey::Number(identity.affinity().unwrap_or(0)),
+            12 => SortKey::Text(identity.description()),
+            13 => SortKey::Text(identity.company()),
+            14 => SortKey::Text(identity.command_line()),
+            _ => SortKey::Text(identity.path().unwrap_or("")),
         }
     }
 
@@ -131,7 +129,7 @@ impl GridModel for DetailsModel {
     }
 
     fn key(row: &ProcRow) -> u64 {
-        row.pid as u64
+        process_key(row)
     }
 }
 
@@ -259,7 +257,7 @@ impl DetailsPage {
             return;
         }
         for index in selected {
-            if let Err(error) = actions::set_priority(rows[index].pid, priority_class(name)) {
+            if let Err(error) = actions::set_priority(rows[index].pid, rows[index].create_time, priority_class(name)) {
                 message_box(hwnd, &error.message, "Set priority", MB_OK | MB_ICONERROR);
                 break;
             }
@@ -272,7 +270,7 @@ impl DetailsPage {
             return;
         };
         let row = &rows[index];
-        if affinity::show(app().main_hwnd(), row.pid, row.name()) {
+        if affinity::show(app().main_hwnd(), row.pid, row.create_time, row.name()) {
             // The sampler re-reads affinity every few seconds; show the new mask right away.
             app().window().invalidate_affinity(row.pid);
         }
@@ -344,7 +342,7 @@ impl DetailsPage {
 
     fn try_pending_focus(&self) {
         if let (Some(pid), Some(grid)) = (self.pending_focus.get(), self.grid()) {
-            if grid.select_key(pid as u64) {
+            if grid.select_where(|row| row.pid == pid) {
                 self.pending_focus.set(None);
             }
         }

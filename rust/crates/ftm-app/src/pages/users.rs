@@ -1,7 +1,6 @@
 //! Users: signed-in sessions with each one's processes, CPU and memory.
 
 use std::cell::{Cell, OnceCell};
-use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -11,7 +10,7 @@ use ftm_core::format;
 use ftm_core::proc::SampleOptions;
 use ftm_core::users::{self, UserSessionRow};
 
-use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, Toolbar, cmp_f64, cmp_text, common_message, has, layout_table_page};
+use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page};
 use crate::app::{app, run_task};
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::table::{Column, column, column_desc};
@@ -42,15 +41,14 @@ impl GridModel for UsersModel {
         }
     }
 
-    fn compare(a: &UserSessionRow, b: &UserSessionRow, column: usize) -> Ordering {
+    fn sort_key(row: &UserSessionRow, column: usize) -> SortKey<'_> {
         match column {
-            0 => cmp_text(&a.user_name, &b.user_name),
-            1 => a.session_id.cmp(&b.session_id),
-            2 => a.state.cmp(b.state),
-            3 => a.process_count.cmp(&b.process_count),
-            4 => cmp_f64(a.cpu_percent, b.cpu_percent),
-            5 => a.memory.cmp(&b.memory),
-            _ => Ordering::Equal,
+            0 => SortKey::Text(&row.user_name),
+            1 => SortKey::Number(row.session_id as u64),
+            2 => SortKey::Exact(row.state),
+            3 => SortKey::Number(row.process_count as u64),
+            4 => SortKey::Real(row.cpu_percent),
+            _ => SortKey::Number(row.memory),
         }
     }
 
