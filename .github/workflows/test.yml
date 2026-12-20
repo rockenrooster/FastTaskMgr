@@ -1,0 +1,45 @@
+name: Tests as administrator
+
+# Every release runs these first (release.yml) and is not published if one fails. To run them
+# for what is on a branch, without releasing: gh workflow run test.yml --ref <branch>
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to test"
+        required: true
+        type: string
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    # About a minute and a half. A test that hangs must not hold up a release for hours.
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Check for administrator rights
+        shell: pwsh
+        run: |
+          # Without these rights the tests still pass, but skip what needs them.
+          $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          if (!$user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "The tests must run as administrator."
+          }
+
+      - name: Install Rust
+        shell: pwsh
+        working-directory: rust
+        run: rustup toolchain install # the one pinned in rust-toolchain.toml
+
+      - name: Test
+        shell: pwsh
+        working-directory: rust
+        run: cargo test --locked --workspace --no-fail-fast

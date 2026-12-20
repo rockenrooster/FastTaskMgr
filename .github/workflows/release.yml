@@ -19,7 +19,16 @@ permissions:
   contents: write
 
 jobs:
+  # Nothing is published unless every test passes as administrator.
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
   release:
+    needs: test
     runs-on: windows-latest
 
     steps:

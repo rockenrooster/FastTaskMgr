@@ -9,7 +9,7 @@ The app, as a Cargo workspace. It installs and runs beside the .NET FastTaskMgr,
 
 ```powershell
 cargo build --release                 # rust\target\release\FastTaskMgrRust.exe
-cargo test                            # core and UI tests
+cargo test                            # core and UI tests; as administrator they also cover services and the autostart task
 cargo run --release --example probe   # performance sources next to the PDH counters they replace
 cargo run --release --example probe -- timing   # what each sample costs
 cargo run --release --example probe -- procs    # the process table as the sampler sees it

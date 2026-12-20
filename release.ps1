@@ -181,4 +181,4 @@ RunGit push -u origin $branch
 RunGit tag $tag
 RunGit push origin $tag
 
-Write-Host "Pushed $branch and $tag. GitHub Actions will build and upload $setupName." -ForegroundColor Green
+Write-Host "Pushed $branch and $tag. GitHub Actions will run the tests, then build and upload $setupName." -ForegroundColor Green

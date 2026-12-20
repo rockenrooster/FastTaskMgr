@@ -191,8 +191,20 @@ present, GitHub's auto-generated notes are used instead.
 .\release.ps1 -Version 0.2.0.5   # tags rust-v0.2.0.5
 ```
 
-Tagged releases are built by GitHub Actions and published as the repository's latest release; rebuilding an older tag
-leaves Latest alone. Signed update manifests require the `FASTTASKMGR_UPDATE_SIGNING_PRIVATE_KEY_PEM` secret; both apps
+GitHub Actions first runs the tests as administrator, which some of them need. If one fails, nothing is published. If
+GitHub itself had a problem, re-run the failed job. Otherwise fix it, remove the tag of the version that was not published
+and release that version again; its notes are already in the changelog:
+
+```powershell
+git push origin --delete rust-vX.Y.Z.W
+git tag -d rust-vX.Y.Z.W
+.\release.ps1 -Version X.Y.Z.W
+```
+
+To run the tests without releasing, push your changes and use `gh workflow run test.yml`.
+
+Once the tests pass, GitHub Actions builds the release and publishes it as the repository's latest; rebuilding an older
+tag leaves Latest alone. Signed update manifests require the `FASTTASKMGR_UPDATE_SIGNING_PRIVATE_KEY_PEM` secret; both apps
 use the same key, and each accepts only manifests naming its own tag and installer.
 
 </details>

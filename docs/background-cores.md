@@ -294,6 +294,8 @@ For benchmark scripts (checked in PowerShell 5.1 and 7):
   whose parent has ended, a child that gave itself all cores (left alone), and a refused program in the tree (released).
 - **Busy tree**: switch back and forth while a tree starts hundreds of processes a second. A job object around the tree
   lists what belongs to it; none of that may keep the old mask.
+- **As administrator**: limit a program that runs as the system, like a backup service, and create the task for "Start
+  with Windows". GitHub runs these before every release.
 - **Finished app**: repeat step 0 with the feature on and off, and compare CPU use with the window hidden to 0.2.0.5. Open
   the hidden window while another program hogs every CPU at normal priority.
 
