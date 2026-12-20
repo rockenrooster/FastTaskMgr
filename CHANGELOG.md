@@ -6,6 +6,8 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+## 0.2.0.6 - 2026-12-19
+
 ### Added
 - Background cores, in Settings and off by default: chosen programs, such as a coding agent or a build tool, and everything they start stay on one half of the processor while you use the PC, so a build no longer makes the screen stutter. They get all cores while you're away: when the PC is locked, the display is off, or there has been no input for five minutes (adjustable). Needs a processor with two L3 caches and at least 6 cores on each, such as a 12- or 16-core Ryzen.
 - Right-click a program on the Processes or Details page and choose "Keep on background cores" to add it.
