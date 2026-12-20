@@ -87,6 +87,8 @@ pub enum Change {
     Sensors,
     /// The update service's state.
     Updates,
+    /// The state of the background cores.
+    Cores,
     /// The user saved new settings.
     Settings,
 }

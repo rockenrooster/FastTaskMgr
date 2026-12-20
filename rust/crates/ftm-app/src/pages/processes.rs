@@ -15,6 +15,7 @@ use ftm_core::win::shell;
 
 use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page, number_contains, process_key};
 use crate::app::app;
+use crate::cores;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
 use crate::ui::table::{Column, column, column_desc};
@@ -35,6 +36,7 @@ const MENU_DETAILS: u32 = 4;
 const MENU_OPEN_LOCATION: u32 = 5;
 const MENU_PROPERTIES: u32 = 6;
 const MENU_SEARCH_ONLINE: u32 = 7;
+const MENU_CORES: u32 = 8;
 
 static COLUMNS: [Column; 9] = [
     column("Name", 180),
@@ -219,8 +221,10 @@ impl ProcessesPage {
         let menu = Menu::new();
         menu.item(MENU_END, "End task", has_selection)
             .item(MENU_END_TREE, "End process tree", has_selection)
-            .item(MENU_RESTART_EXPLORER, "Restart Explorer", true)
-            .separator()
+            .item(MENU_RESTART_EXPLORER, "Restart Explorer", true);
+        let path = selected.as_ref().and_then(|(rows, index)| rows[*index].identity.path());
+        cores::add_menu_item(&menu, MENU_CORES, path);
+        menu.separator()
             .item(MENU_DETAILS, "Go to details", has_selection)
             .item(MENU_OPEN_LOCATION, "Open file location", has_path)
             .item(MENU_PROPERTIES, "Properties", has_path)
@@ -231,6 +235,7 @@ impl ProcessesPage {
             MENU_END => self.end_selected(),
             MENU_END_TREE => self.end_selected_tree(),
             MENU_RESTART_EXPLORER => self.restart_explorer(),
+            MENU_CORES => cores::toggle_program(app().main_hwnd(), path.unwrap_or("")),
             MENU_DETAILS => {
                 if let Some((rows, index)) = selected {
                     app().window().go_to_details(rows[index].pid);

@@ -8,14 +8,16 @@ use std::path::PathBuf;
 /// Loaded on first use instead of at process start. Every DLL the loader has to map and
 /// initialise before `main` runs adds to the time to the first frame, and most of these are
 /// only needed for one page or one action.
-const DELAY_LOADED: [&str; 13] = [
+const DELAY_LOADED: [&str; 15] = [
     "advapi32.dll",
     "bcrypt.dll",
+    "comdlg32.dll",
     // Not for GDI itself, which the first frame needs, but for the graphics kernel calls behind
     // it: linked directly, those pull in dxcore.dll and crypt32.dll before main runs.
     "gdi32.dll",
     "iphlpapi.dll",
     "ole32.dll",
+    "oleaut32.dll",
     "powrprof.dll",
     "shell32.dll",
     "shlwapi.dll",

@@ -1,0 +1,388 @@
+//! Background cores, the app's side: the engine on a thread of its own, and what the window and
+//! the pages ask of it. The process sampler cannot do it, because that stops while the window is
+//! hidden. The thread only exists while the feature is on.
+
+use std::cell::{OnceCell, RefCell};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, PostMessageW};
+
+use ftm_core::cores::{Engine, Halves, Rules, Signals, cpu_ranges, foreground_fills_screen, idle_time, is_away, is_refused, program_for, program_in_front, release_all};
+use ftm_core::settings::BackgroundCores;
+use ftm_core::win::{Handle, to_wide};
+use ftm_core::{PRODUCT_ID, PRODUCT_NAME};
+
+use crate::app::{WM_APP_CORES, app};
+use crate::ui::menu::Menu;
+use crate::ui::win::message_box;
+
+/// Children inherit the limit, so this only has to find programs that were just started.
+const PASS: Duration = Duration::from_secs(10);
+/// How soon the end of an absence without input is noticed.
+const BACK: Duration = Duration::from_secs(1);
+const PAUSE: Duration = Duration::from_secs(3600);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum State {
+    #[default]
+    Off,
+    /// The PC is in use: the listed programs are on the background half.
+    Limited,
+    /// Nobody is there: they have all cores.
+    Away,
+    /// The same, because the user asked for it.
+    Paused,
+    /// Another copy of this app is doing it.
+    Elsewhere,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Status {
+    pub state: State,
+    /// Programs that could not be changed, usually because they run as administrator.
+    pub denied: usize,
+}
+
+enum Command {
+    Settings(BackgroundCores),
+    DisplayOff(bool),
+    Locked(bool),
+    InFront(u32),
+    Pause(bool),
+    Count(Sender<usize>),
+}
+
+struct Worker {
+    commands: Sender<Command>,
+    thread: JoinHandle<()>,
+}
+
+#[derive(Default)]
+pub struct Cores {
+    halves: OnceCell<Option<Halves>>,
+    worker: RefCell<Option<Worker>>,
+    status: Arc<Mutex<Status>>,
+}
+
+/// Set while programs may be limited, for [`release_before_crash`].
+static LIMITING: Mutex<Option<Halves>> = Mutex::new(None);
+
+impl Cores {
+    /// This processor's halves; `None` when the feature is not offered on it.
+    pub fn halves(&self) -> Option<Halves> {
+        *self.halves.get_or_init(Halves::read)
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.worker.borrow().is_some()
+    }
+
+    pub fn status(&self) -> Status {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts, changes or stops limiting. The status goes to `window` as [`WM_APP_CORES`].
+    pub fn apply(&self, window: HWND, settings: &BackgroundCores) {
+        let Some(halves) = settings.enabled.then(|| self.halves()).flatten() else {
+            self.stop();
+            return;
+        };
+        if !self.is_on() {
+            let (commands, received) = channel();
+            let status = Arc::clone(&self.status);
+            let window = window as usize;
+            let thread = std::thread::Builder::new().name("cores".into()).spawn(move || Limiter::new(halves, status, window).run(&received));
+            *self.worker.borrow_mut() = thread.ok().map(|thread| Worker { commands, thread });
+        }
+        self.send(Command::Settings(settings.clone()));
+    }
+
+    /// Gives all cores back to everything that is limited, and waits for that.
+    pub fn stop(&self) {
+        let Some(Worker { commands, thread }) = self.worker.take() else {
+            return;
+        };
+        drop(commands); // the thread ends when nobody can send to it any more
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(worker) = &*self.worker.borrow() {
+            let _ = worker.commands.send(command);
+        }
+    }
+
+    pub fn display_off(&self, off: bool) {
+        self.send(Command::DisplayOff(off));
+    }
+
+    pub fn locked(&self, locked: bool) {
+        self.send(Command::Locked(locked));
+    }
+
+    /// The window that just came to the front belongs to this process.
+    pub fn in_front(&self, pid: u32) {
+        self.send(Command::InFront(pid));
+    }
+
+    pub fn pause(&self, pause: bool) {
+        self.send(Command::Pause(pause));
+    }
+
+    /// How many processes are limited, counted now.
+    pub fn count(&self) -> Option<usize> {
+        let (reply, answer) = channel();
+        self.send(Command::Count(reply));
+        answer.recv_timeout(Duration::from_millis(500)).ok()
+    }
+}
+
+/// For the panic hook: gives all cores back before the app is gone. Works from any thread.
+pub fn release_before_crash() {
+    let halves = LIMITING.try_lock().ok().and_then(|halves| *halves);
+    if let Some(halves) = halves {
+        release_all(&halves);
+    }
+}
+
+/// Only one copy of this app may limit programs in a session: a development build and the
+/// installed app would keep undoing each other's work.
+struct Slot {
+    mutex: Handle,
+    owned: bool,
+}
+
+impl Slot {
+    fn new() -> Slot {
+        // Null when the other copy runs as administrator and this one does not.
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, to_wide(&format!("Local\\{PRODUCT_ID}.BackgroundCores")).as_ptr()) };
+        Slot { mutex: Handle::new(mutex), owned: false }
+    }
+
+    /// Takes the slot if it is free. It belongs to the calling thread.
+    fn take(&mut self) -> bool {
+        if !self.mutex.is_valid() {
+            *self = Slot::new();
+        }
+        self.owned = self.owned || (self.mutex.is_valid() && matches!(unsafe { WaitForSingleObject(self.mutex.raw(), 0) }, WAIT_OBJECT_0 | WAIT_ABANDONED));
+        self.owned
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { ReleaseMutex(self.mutex.raw()) };
+        }
+    }
+}
+
+struct Limiter {
+    engine: Engine,
+    halves: Halves,
+    status: Arc<Mutex<Status>>,
+    window: usize,
+    settings: BackgroundCores,
+    new_settings: bool,
+    signals: Signals,
+    paused_until: Option<Instant>,
+    /// What the limited programs have now; `None` until this copy has taken over.
+    away: Option<bool>,
+    next_pass: Instant,
+}
+
+impl Limiter {
+    fn new(halves: Halves, status: Arc<Mutex<Status>>, window: usize) -> Limiter {
+        Limiter {
+            engine: Engine::new(halves),
+            halves,
+            status,
+            window,
+            settings: BackgroundCores::default(),
+            new_settings: false,
+            signals: Signals::default(),
+            paused_until: None,
+            away: None,
+            next_pass: Instant::now(),
+        }
+    }
+
+    fn run(mut self, commands: &Receiver<Command>) {
+        let mut slot = Slot::new();
+        loop {
+            let mut wait = self.next_pass.saturating_duration_since(Instant::now());
+            if self.away == Some(true) {
+                wait = wait.min(BACK);
+            }
+            match commands.recv_timeout(wait) {
+                Ok(command) => self.handle(command),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+
+            let state = if slot.take() { self.update() } else { State::Elsewhere };
+            if Instant::now() >= self.next_pass {
+                if state != State::Elsewhere {
+                    self.engine.pass();
+                    // Already in front when it was limited: no window comes to the front then.
+                    if let Some(pid) = program_in_front() {
+                        self.engine.in_front(pid);
+                    }
+                }
+                self.next_pass = Instant::now() + PASS;
+            }
+            self.report(Status { state, denied: self.engine.denied() });
+        }
+
+        if self.away.is_some() {
+            self.engine.release();
+            *LIMITING.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        self.report(Status::default());
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Settings(settings) => {
+                self.settings = settings;
+                self.new_settings = true;
+                self.next_pass = Instant::now();
+            }
+            Command::DisplayOff(off) => self.signals.display_off = off,
+            Command::Locked(locked) => self.signals.locked = locked,
+            // Not while another copy does the limiting, by a list of its own.
+            Command::InFront(pid) if self.away.is_some() => self.engine.in_front(pid),
+            Command::InFront(_) => {}
+            Command::Pause(pause) => self.paused_until = pause.then(|| Instant::now() + PAUSE),
+            Command::Count(reply) => {
+                let _ = reply.send(self.engine.count());
+            }
+        }
+    }
+
+    /// Takes new settings, and switches when somebody has left or come back.
+    fn update(&mut self) -> State {
+        if std::mem::take(&mut self.new_settings) {
+            self.engine.set_programs(&self.settings.programs);
+        }
+        let paused = self.paused_until.is_some_and(|until| Instant::now() < until);
+        let after = Duration::from_secs(self.settings.away_minutes.max(1) as u64 * 60);
+        self.signals.idle = idle_time();
+        self.signals.full_screen = self.signals.idle >= after && foreground_fills_screen();
+        let away = is_away(&self.signals, after);
+        let all_cores = paused || away;
+        if self.away != Some(all_cores) {
+            *LIMITING.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.halves);
+            self.engine.set_away(all_cores);
+            self.away = Some(all_cores);
+        }
+        if paused {
+            State::Paused
+        } else if away {
+            State::Away
+        } else {
+            State::Limited
+        }
+    }
+
+    fn report(&self, status: Status) {
+        let changed = {
+            let mut known = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *known, status) != status
+        };
+        if changed {
+            unsafe { PostMessageW(self.window as HWND, WM_APP_CORES, 0, 0) };
+        }
+    }
+}
+
+// ---- words and menus ------------------------------------------------------------------
+
+/// "process" or "processes", with the number.
+pub fn processes(count: usize) -> String {
+    format!("{count} process{}", if count == 1 { "" } else { "es" })
+}
+
+/// The second line of the notification area icon's tooltip.
+pub fn tooltip(state: State) -> Option<&'static str> {
+    match state {
+        State::Off => None,
+        State::Limited => Some("Background cores: limit on"),
+        State::Away => Some("Background cores: all cores while you're away"),
+        State::Paused => Some("Background cores: paused"),
+        State::Elsewhere => Some("Background cores: another copy does it"),
+    }
+}
+
+/// Adds "Keep on background cores" to a process's menu, checked for a listed program. Left out
+/// where the feature is not offered.
+pub fn add_menu_item(menu: &Menu, id: u32, path: Option<&str>) {
+    if app().cores.halves().is_none() {
+        return;
+    }
+    let program = path.and_then(program_for).filter(|program| !is_refused(&program.exe));
+    menu.check(id, "Keep on background cores", path.is_some_and(is_listed), program.is_some());
+}
+
+fn is_listed(path: &str) -> bool {
+    let settings = app().settings.borrow();
+    settings.background_cores.enabled && Rules::new(&settings.background_cores.programs).matches(path)
+}
+
+/// The menu item was chosen: lists the program, or takes it off the list.
+pub fn toggle_program(owner: HWND, path: &str) {
+    let (Some(halves), Some(program)) = (app().cores.halves(), program_for(path)) else {
+        return;
+    };
+    let listed = is_listed(path);
+    let mut settings = app().settings.borrow().background_cores.clone();
+    if listed {
+        settings.programs.retain(|program| !Rules::new(std::slice::from_ref(program)).matches(path));
+    } else {
+        if !settings.enabled {
+            let question = format!(
+                "Keep {} and everything it starts on CPUs {} while you use the PC?\n\nThis turns on Background cores (see Settings). Its programs get all cores while you're away, and {PRODUCT_NAME} stays in the notification area when you close its window.",
+                program.exe,
+                cpu_ranges(halves.background)
+            );
+            if message_box(owner, &question, "Background cores", MB_YESNO | MB_ICONQUESTION) != IDYES {
+                return;
+            }
+            settings.enabled = true;
+        }
+        if !Rules::new(&settings.programs).matches(path) {
+            settings.programs.push(program);
+        }
+    }
+    app().settings.borrow_mut().background_cores = settings;
+    app().window().apply_settings();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_copy_at_a_time() {
+        let mut first = Slot::new();
+        assert!(first.take() && first.take());
+        std::thread::spawn(|| assert!(!Slot::new().take(), "taken by another copy")).join().expect("thread");
+        drop(first);
+        std::thread::spawn(|| assert!(Slot::new().take(), "free again")).join().expect("thread");
+    }
+
+    #[test]
+    fn process_counts() {
+        assert_eq!(processes(0), "0 processes");
+        assert_eq!(processes(1), "1 process");
+        assert_eq!(processes(212), "212 processes");
+    }
+}

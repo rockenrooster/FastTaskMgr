@@ -1,0 +1,578 @@
+//! Limits programs by their affinity mask, and finds them again by it.
+
+use std::collections::{HashMap, HashSet};
+
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+use super::rules::{Rules, is_refused};
+use super::topology::Halves;
+use crate::proc::actions::{query_affinity_masks, swap_affinity};
+use crate::proc::image_path;
+use crate::proc::snapshot::{RawProcess, Snapshot};
+use crate::settings::Program;
+use crate::win::from_wide;
+
+/// Processes go on starting others while their masks are changed, so look again until nothing
+/// new turns up, but not forever.
+const ROUNDS: u32 = 8;
+
+/// A process, told apart from later owners of its PID by when it was created.
+type Id = (u32, i64);
+
+pub struct Engine {
+    halves: Halves,
+    rules: Rules,
+    /// The marker mask limited programs have now.
+    current: u64,
+    snapshot: Snapshot,
+    /// What earlier passes have looked at.
+    seen: HashSet<Id>,
+    /// Programs that refused their last change, usually because they run as administrator.
+    denied: HashSet<Id>,
+    /// A process that was just being created during a switch can miss it: look once more.
+    recheck: bool,
+    session: u32,
+}
+
+impl Engine {
+    pub fn new(halves: Halves) -> Engine {
+        let own_pid = std::process::id();
+        // Started by a limited program, this app would pass the limit on to what it starts.
+        if let Some(mask) = read_mask(own_pid).filter(|mask| halves.is_marker(*mask)) {
+            let _ = swap_affinity(own_pid, 0, mask, halves.all);
+        }
+        let mut session = 0;
+        unsafe { ProcessIdToSessionId(own_pid, &mut session) };
+        Engine { halves, rules: Rules::default(), current: halves.background, snapshot: Snapshot::new(), seen: HashSet::new(), denied: HashSet::new(), recheck: false, session }
+    }
+
+    /// Takes a new list of programs; the next pass limits them. Which rule a program was limited
+    /// by is not recorded, so when one is gone everything gets all cores back first.
+    pub fn set_programs(&mut self, programs: &[Program]) {
+        let rules = Rules::new(programs);
+        if rules == self.rules {
+            return;
+        }
+        if !self.rules.all_in(&rules) {
+            self.release();
+        }
+        self.rules = rules;
+        self.seen.clear();
+    }
+
+    /// Moves every limited program to all cores but the marker thread, or back to the background
+    /// half. Also takes over what a copy of this app that crashed has left behind.
+    pub fn set_away(&mut self, away: bool) -> usize {
+        self.current = if away { self.halves.away } else { self.halves.background };
+        self.recheck = true;
+        self.swap_all(self.current)
+    }
+
+    /// Gives all cores back to every limited program.
+    pub fn release(&mut self) -> usize {
+        self.swap_all(self.halves.all)
+    }
+
+    /// Limits the listed programs that started since the last pass. What they start later
+    /// inherits the mask from them.
+    pub fn pass(&mut self) {
+        if std::mem::take(&mut self.recheck) {
+            self.swap_all(self.current);
+        }
+        if self.rules.is_empty() || !self.snapshot.read() {
+            return;
+        }
+
+        let (mut listed, mut refused) = (Vec::new(), Vec::new());
+        let mut seen = HashSet::with_capacity(self.seen.len() + 64);
+        for process in self.snapshot.processes().filter(|process| self.may_change(process)) {
+            let id = (process.pid, process.create_time);
+            seen.insert(id);
+            if self.seen.contains(&id) {
+                continue;
+            }
+            let name = from_wide(process.name);
+            if is_refused(&name) {
+                refused.push(id);
+            } else if self.rules.has_name(&name) {
+                listed.push(id);
+            }
+        }
+        self.denied.retain(|id| seen.contains(id));
+        self.seen = seen;
+
+        // Explorer restarted by a limited program would limit all that is started from it.
+        for id in refused {
+            if self.is_marked(id.0) {
+                self.move_tree(id, false);
+            }
+        }
+        for id in listed {
+            if read_mask(id.0) == Some(self.halves.all) && self.has_listed_path(id.0) {
+                self.move_tree(id, true);
+            }
+        }
+        self.snapshot.release();
+    }
+
+    /// The window in front belongs to this process. A program that is only limited because a
+    /// limited one opened it gets all cores back for good, with everything it has started.
+    pub fn in_front(&mut self, pid: u32) {
+        if pid == std::process::id() || !self.is_marked(pid) || !self.snapshot.read() {
+            return;
+        }
+        let process = self.snapshot.processes().find(|process| process.pid == pid).filter(|process| self.may_change(process) && !self.is_listed(process));
+        if let Some(id) = process.map(|process| (process.pid, process.create_time)) {
+            self.move_tree(id, false);
+        }
+        self.snapshot.release();
+    }
+
+    /// How many processes are limited (or marked, while nobody is at the PC).
+    pub fn count(&mut self) -> usize {
+        if !self.snapshot.read() {
+            return 0;
+        }
+        let count = self.snapshot.processes().filter(|process| self.may_change(process) && self.is_marked(process.pid)).count();
+        self.snapshot.release();
+        count
+    }
+
+    /// How many running programs refused their last change.
+    pub fn denied(&self) -> usize {
+        self.denied.len()
+    }
+
+    /// Other sessions belong to other people. A process without threads has ended and is only
+    /// held open by somebody.
+    fn may_change(&self, process: &RawProcess<'_>) -> bool {
+        process.session_id == self.session && process.thread_count > 0 && process.pid != std::process::id()
+    }
+
+    fn is_marked(&self, pid: u32) -> bool {
+        read_mask(pid).is_some_and(|mask| self.halves.is_marker(mask))
+    }
+
+    fn is_listed(&self, process: &RawProcess<'_>) -> bool {
+        self.rules.has_name(&from_wide(process.name)) && self.has_listed_path(process.pid)
+    }
+
+    fn has_listed_path(&self, pid: u32) -> bool {
+        image_path(pid).is_some_and(|path| self.rules.matches(&path))
+    }
+
+    /// Gives every process that has a marker mask the mask `to`. Returns how many changed.
+    fn swap_all(&mut self, to: u64) -> usize {
+        let mut changed = 0;
+        // Asked again below. The others were listed but could never be limited.
+        let halves = self.halves;
+        self.denied.retain(|id| read_mask(id.0).is_some_and(|mask| !halves.is_marker(mask)));
+        let mut denied = HashSet::new();
+        for _ in 0..ROUNDS {
+            if !self.snapshot.read() {
+                break;
+            }
+            let mut found = 0;
+            denied.clear();
+            for process in self.snapshot.processes().filter(|process| self.may_change(process)) {
+                let Some(mask) = read_mask(process.pid).filter(|mask| *mask != to && self.halves.is_marker(*mask)) else {
+                    continue;
+                };
+                match swap_affinity(process.pid, process.create_time, mask, to) {
+                    Ok(true) => found += 1,
+                    // Runs as administrator, or is just ending. Not counted as found: asking
+                    // again would not change the answer.
+                    Err(error) if error.is_access_denied() => {
+                        denied.insert((process.pid, process.create_time));
+                    }
+                    Ok(false) | Err(_) => {}
+                }
+            }
+            changed += found;
+            if found == 0 {
+                break;
+            }
+        }
+        self.denied.extend(denied);
+        self.snapshot.release();
+        changed
+    }
+
+    /// Moves a program and everything it has started so far: from all cores to the current mask
+    /// (`limit`), or from a marker mask back to all cores.
+    fn move_tree(&mut self, root: Id, limit: bool) {
+        let mut members = vec![root];
+        let mut moved = HashSet::new();
+        for _ in 0..ROUNDS {
+            if !self.snapshot.read() {
+                break;
+            }
+            self.add_descendants(&mut members, limit);
+            let new: Vec<Id> = members.iter().copied().filter(|id| moved.insert(*id)).collect();
+            if new.is_empty() {
+                break;
+            }
+            for id in new {
+                let masks = if limit { Some((self.halves.all, self.current)) } else { read_mask(id.0).filter(|mask| self.halves.is_marker(*mask)).map(|mask| (mask, self.halves.all)) };
+                if masks.is_some_and(|(from, to)| swap_affinity(id.0, id.1, from, to).is_err_and(|error| error.is_access_denied())) {
+                    self.denied.insert(id);
+                }
+            }
+        }
+    }
+
+    /// Adds the children, grandchildren and so on of `members` that are in the snapshot.
+    fn add_descendants(&self, members: &mut Vec<Id>, limit: bool) {
+        let mut created: HashMap<u32, i64> = HashMap::new();
+        let mut children: HashMap<u32, Vec<RawProcess<'_>>> = HashMap::new();
+        for process in self.snapshot.processes() {
+            created.insert(process.pid, process.create_time);
+            children.entry(process.parent_pid).or_default().push(process);
+        }
+
+        let mut known: HashSet<Id> = members.iter().copied().collect();
+        let mut index = 0;
+        while let Some((pid, born)) = members.get(index).copied() {
+            index += 1;
+            // A parent PID stays noted after the parent has ended and may have a new owner:
+            // children older than the parent, or younger than the new owner, are not its own.
+            let next_owner = created.get(&pid).copied().filter(|other| *other != born).unwrap_or(i64::MAX);
+            for child in children.get(&pid).into_iter().flatten() {
+                let id = (child.pid, child.create_time);
+                let is_child = child.create_time >= born && child.create_time < next_owner && !known.contains(&id);
+                if !is_child || !self.may_change(child) {
+                    continue;
+                }
+                // Windows' own programs are never limited, and a listed program stays limited
+                // whoever started it.
+                let left_alone = if limit { is_refused(&from_wide(child.name)) } else { self.is_listed(child) };
+                if !left_alone {
+                    known.insert(id);
+                    members.push(id);
+                }
+            }
+        }
+    }
+}
+
+/// Gives all cores back to everything that is limited. It needs no list, only the masks, so it
+/// also works for an app that is about to crash.
+pub fn release_all(halves: &Halves) -> usize {
+    Engine::new(*halves).release()
+}
+
+fn read_mask(pid: u32) -> Option<u64> {
+    query_affinity_masks(pid).map(|(process, _)| process)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cores::program_for;
+    use crate::proc::actions::set_affinity;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    };
+
+    const NO_WINDOW: u32 = 0x0800_0000;
+
+    /// One test at a time: the engine changes everything that carries its masks.
+    static ENGINE: Mutex<()> = Mutex::new(());
+
+    /// A folder with a copy of cmd.exe to write rules about, and masks no other engine uses, so
+    /// a copy of the app that is limiting programs on this PC is not disturbed.
+    struct Lab {
+        halves: Halves,
+        folder: PathBuf,
+        _one_at_a_time: MutexGuard<'static, ()>,
+    }
+
+    impl Lab {
+        fn open(name: &str) -> Lab {
+            let guard = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
+            let (_, all) = query_affinity_masks(std::process::id()).expect("own masks");
+            // The tests may themselves run from a limited program.
+            set_affinity(std::process::id(), 0, all).expect("all cores for the tests");
+            let first = 1 << all.trailing_zeros();
+            let halves = Halves { all, background: all & 0x5555_5555_5555_5555, away: all & !first };
+            let folder = std::env::current_exe().expect("exe").with_file_name(format!("cores-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).expect("folder");
+            let lab = Lab { halves, folder, _one_at_a_time: guard };
+            lab.copy_cmd("agent.exe");
+            lab
+        }
+
+        fn copy_cmd(&self, name: &str) -> String {
+            let target = self.folder.join(name);
+            let system = std::env::var("SystemRoot").expect("SystemRoot");
+            std::fs::copy(format!(r"{system}\System32\cmd.exe"), &target).expect("copy of cmd");
+            target.to_string_lossy().into_owned()
+        }
+
+        fn agent(&self) -> Agent {
+            Agent::start(&self.folder.join("agent.exe").to_string_lossy())
+        }
+
+        fn engine(&self) -> Engine {
+            let mut engine = Engine::new(self.halves);
+            engine.set_programs(&[program_for(&self.folder.join("agent.exe").to_string_lossy()).expect("rule")]);
+            engine
+        }
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            release_all(&self.halves);
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(&self.folder).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50)); // its programs are still ending
+            }
+        }
+    }
+
+    /// A command prompt that runs the lines it is sent, in a job that ends all it started.
+    struct Agent {
+        shell: Child,
+        output: BufReader<std::process::ChildStdout>,
+        job: crate::win::Handle,
+    }
+
+    impl Agent {
+        fn start(path: &str) -> Agent {
+            let mut shell = Command::new(path).args(["/q", "/d", "/k", "prompt $s"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().expect("agent");
+            let job = crate::win::Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            unsafe {
+                assert_ne!(SetInformationJobObject(job.raw(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32), 0);
+                assert_ne!(AssignProcessToJobObject(job.raw(), shell.as_raw_handle()), 0);
+            }
+            let output = BufReader::new(shell.stdout.take().expect("output"));
+            Agent { shell, output, job }
+        }
+
+        fn pid(&self) -> u32 {
+            self.shell.id()
+        }
+
+        /// Runs a line and returns once it is done.
+        fn run(&mut self, line: &str) {
+            let input = self.shell.stdin.as_mut().expect("input");
+            write!(input, "{line}\r\necho done\r\n").expect("send");
+            let mut text = String::new();
+            while !text.trim_end().ends_with("done") {
+                text.clear();
+                assert!(self.output.read_line(&mut text).expect("read") > 0, "the agent ended");
+            }
+        }
+
+        /// Everything in the tree, also what no longer has a living parent.
+        fn tree(&self) -> Vec<u32> {
+            let mut list = [0usize; 4096];
+            unsafe { QueryInformationJobObject(self.job.raw(), JobObjectBasicProcessIdList, list.as_mut_ptr().cast(), size_of_val(&list) as u32, std::ptr::null_mut()) };
+            // Two 32-bit counts, then the PIDs.
+            list[1..1 + (list[0] >> 32)].iter().map(|pid| *pid as u32).collect()
+        }
+
+        /// Waits for a process of this name in the tree.
+        fn wait_for(&self, name: &str) -> u32 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let found = self.tree().into_iter().find(|pid| image_path(*pid).is_some_and(|path| path.to_ascii_lowercase().ends_with(&format!("\\{}", name.to_ascii_lowercase()))));
+                if let Some(pid) = found {
+                    return pid;
+                }
+                assert!(Instant::now() < deadline, "{name} should have started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Agent {
+        fn drop(&mut self) {
+            self.job = crate::win::Handle::invalid(); // ends the whole tree
+            let _ = self.shell.wait();
+        }
+    }
+
+    const LASTING: &str = "ping -n 60 127.0.0.1";
+
+    #[test]
+    fn a_limit_reaches_what_was_started_before_and_after_it() {
+        let lab = Lab::open("reach");
+        let mut agent = lab.agent();
+        agent.run(&format!("start \"\" /b {LASTING} >nul"));
+        let before = agent.wait_for("ping.exe");
+
+        let mut engine = lab.engine();
+        engine.pass();
+        assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
+        assert_eq!(read_mask(before), Some(lab.halves.background));
+        agent.run("start \"\" /b waitfor /t 60 FastTaskMgrCoresTest >nul 2>nul");
+        let after = agent.wait_for("waitfor.exe");
+        assert_eq!(read_mask(after), Some(lab.halves.background));
+        assert!(engine.count() >= 3);
+
+        // Away and back again, then off.
+        assert!(engine.set_away(true) >= 3);
+        assert!([agent.pid(), before, after].iter().all(|pid| read_mask(*pid) == Some(lab.halves.away)));
+        engine.set_away(false);
+        assert!([agent.pid(), before, after].iter().all(|pid| read_mask(*pid) == Some(lab.halves.background)));
+        assert!(engine.release() >= 3);
+        assert!([agent.pid(), before, after].iter().all(|pid| read_mask(*pid) == Some(lab.halves.all)));
+        assert_eq!((engine.count(), engine.denied()), (0, 0));
+    }
+
+    #[test]
+    fn children_without_a_living_parent_are_not_lost() {
+        let lab = Lab::open("orphans");
+        let mut agent = lab.agent();
+        let mut engine = lab.engine();
+        engine.pass();
+        // Here: started by a shell that ended at once.
+        agent.run(&format!("cmd /d /c start \"\" /b {LASTING} ^>nul"));
+        let here = agent.wait_for("ping.exe");
+        assert_eq!(read_mask(here), Some(lab.halves.background));
+        engine.set_away(true);
+        assert_eq!(read_mask(here), Some(lab.halves.away));
+        // And away.
+        agent.run("cmd /d /c start \"\" /b waitfor /t 60 FastTaskMgrCoresTest ^>nul");
+        let away = agent.wait_for("waitfor.exe");
+        assert_eq!(read_mask(away), Some(lab.halves.away));
+        engine.set_away(false);
+        assert_eq!((read_mask(here), read_mask(away)), (Some(lab.halves.background), Some(lab.halves.background)));
+        engine.release();
+        assert_eq!((read_mask(here), read_mask(away)), (Some(lab.halves.all), Some(lab.halves.all)));
+    }
+
+    #[test]
+    fn masks_set_by_someone_else_stay() {
+        let lab = Lab::open("others");
+        let mut agent = lab.agent();
+        let mut engine = lab.engine();
+        engine.pass();
+        agent.run(&format!("start \"\" /b {LASTING} >nul"));
+        agent.run("start \"\" /b waitfor /t 60 FastTaskMgrCoresTest >nul 2>nul");
+        let (chosen, freed) = (agent.wait_for("ping.exe"), agent.wait_for("waitfor.exe"));
+        let one_cpu = 1 << lab.halves.all.trailing_zeros();
+        set_affinity(chosen, 0, one_cpu).expect("set by hand");
+        set_affinity(freed, 0, lab.halves.all).expect("a benchmark takes all cores");
+        engine.set_away(true);
+        engine.pass();
+        engine.set_away(false);
+        engine.pass();
+        assert_eq!((read_mask(chosen), read_mask(freed)), (Some(one_cpu), Some(lab.halves.all)));
+        assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
+        engine.release();
+        assert_eq!(read_mask(chosen), Some(one_cpu));
+    }
+
+    #[test]
+    fn programs_windows_starts_everything_from_do_not_stay_limited() {
+        let lab = Lab::open("refused");
+        let explorer = lab.copy_cmd("explorer.exe");
+        let mut agent = lab.agent();
+        let mut engine = lab.engine();
+        engine.pass();
+        agent.run(&format!("start \"\" /b \"{explorer}\" /d /c {LASTING} ^>nul"));
+        let (explorer, started_by_it) = (agent.wait_for("explorer.exe"), agent.wait_for("ping.exe"));
+        assert_eq!(read_mask(explorer), Some(lab.halves.background));
+        engine.pass();
+        assert_eq!((read_mask(explorer), read_mask(started_by_it)), (Some(lab.halves.all), Some(lab.halves.all)));
+        assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
+    }
+
+    #[test]
+    fn a_program_whose_window_comes_to_the_front_is_released() {
+        let lab = Lab::open("front");
+        let browser = lab.copy_cmd("browser.exe");
+        let mut agent = lab.agent();
+        let mut engine = lab.engine();
+        engine.pass();
+        // The program opened from the agent has a child, and an agent of its own.
+        let inner = lab.folder.join("agent.exe");
+        agent.run(&format!("start \"\" /b \"{browser}\" /d /c \"start \"\" /b {LASTING} & \"{}\" /d /c waitfor /t 60 FastTaskMgrCoresTest\" ^>nul 2^>nul", inner.display()));
+        let (browser, child, inner_child) = (agent.wait_for("browser.exe"), agent.wait_for("ping.exe"), agent.wait_for("waitfor.exe"));
+        engine.in_front(agent.pid());
+        assert_eq!(read_mask(agent.pid()), Some(lab.halves.background), "a listed program stays limited");
+        engine.in_front(browser);
+        assert_eq!((read_mask(browser), read_mask(child)), (Some(lab.halves.all), Some(lab.halves.all)));
+        assert_eq!(read_mask(inner_child), Some(lab.halves.background), "a listed program below it stays limited");
+        engine.set_away(true);
+        engine.set_away(false);
+        engine.pass();
+        assert_eq!((read_mask(browser), read_mask(child)), (Some(lab.halves.all), Some(lab.halves.all)), "for good");
+    }
+
+    #[test]
+    fn a_rule_that_is_gone_releases_its_programs() {
+        let lab = Lab::open("rules");
+        let other = lab.copy_cmd("other.exe");
+        let (agent, other) = (lab.agent(), Agent::start(&other));
+        let rule = |name: &str| program_for(&lab.folder.join(name).to_string_lossy()).expect("rule");
+        let mut engine = lab.engine();
+        engine.pass();
+        assert_eq!((read_mask(agent.pid()), read_mask(other.pid())), (Some(lab.halves.background), Some(lab.halves.all)));
+        engine.set_programs(&[rule("agent.exe"), rule("other.exe")]);
+        engine.pass();
+        assert_eq!((read_mask(agent.pid()), read_mask(other.pid())), (Some(lab.halves.background), Some(lab.halves.background)));
+        engine.set_programs(&[rule("other.exe")]);
+        engine.pass();
+        assert_eq!((read_mask(agent.pid()), read_mask(other.pid())), (Some(lab.halves.all), Some(lab.halves.background)));
+    }
+
+    #[test]
+    fn the_next_start_takes_over_after_a_crash() {
+        let lab = Lab::open("crash");
+        let agent = lab.agent();
+        let mut crashed = lab.engine();
+        crashed.pass();
+        crashed.set_away(true);
+        drop(crashed);
+        assert_eq!(read_mask(agent.pid()), Some(lab.halves.away));
+        let mut engine = lab.engine();
+        engine.set_away(false);
+        assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
+        // An app that is crashing has no engine at hand.
+        release_all(&lab.halves);
+        assert_eq!(read_mask(agent.pid()), Some(lab.halves.all));
+    }
+
+    #[test]
+    fn nothing_is_left_behind_in_a_busy_tree() {
+        let lab = Lab::open("busy");
+        let mut agent = lab.agent();
+        let mut engine = lab.engine();
+        engine.pass();
+        // Shells that start others without a pause, some leaving a child without a parent.
+        for _ in 0..6 {
+            agent.run("start \"\" /b cmd /d /c \"for /l %i in (1,1,400) do @cmd /d /c start \"\" /b cmd /d /c ping -n 2 127.0.0.1 ^>nul\"");
+        }
+        let (mut away, mut checked) = (false, 0);
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            away = !away;
+            engine.set_away(away);
+            let old = if away { lab.halves.background } else { lab.halves.away };
+            for pid in agent.tree() {
+                let mask = read_mask(pid);
+                checked += mask.is_some() as u32;
+                assert_ne!(mask, Some(old), "{pid} missed a switch");
+            }
+        }
+        assert!(checked > 500, "only {checked} processes checked");
+        engine.release();
+        let left: Vec<u32> = agent.tree().into_iter().filter(|pid| read_mask(*pid).is_some_and(|mask| lab.halves.is_marker(mask))).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}

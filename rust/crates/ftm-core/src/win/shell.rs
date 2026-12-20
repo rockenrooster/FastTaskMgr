@@ -10,7 +10,7 @@ use windows_sys::Win32::Foundation::{HANDLE, S_OK};
 use windows_sys::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid};
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_CommonStartup, FOLDERID_LocalAppData, FOLDERID_Startup, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    FOLDERID_CommonStartup, FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_Startup, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
     SHGetKnownFolderPath, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -59,6 +59,7 @@ pub fn shell_execute(file: &str, parameters: Option<&str>, verb: Option<&str>) -
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KnownFolder {
     LocalAppData,
+    ProgramFiles,
     Startup,
     CommonStartup,
 }
@@ -66,6 +67,7 @@ pub enum KnownFolder {
 pub fn known_folder(folder: KnownFolder) -> Option<String> {
     let id: &GUID = match folder {
         KnownFolder::LocalAppData => &FOLDERID_LocalAppData,
+        KnownFolder::ProgramFiles => &FOLDERID_ProgramFiles,
         KnownFolder::Startup => &FOLDERID_Startup,
         KnownFolder::CommonStartup => &FOLDERID_CommonStartup,
     };
@@ -89,7 +91,7 @@ pub fn is_administrator() -> bool {
 }
 
 #[repr(C)]
-struct UnknownVtbl {
+pub(super) struct UnknownVtbl {
     query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
@@ -116,10 +118,12 @@ const IID_SHELL_LINK_W: GUID = GUID { data1: 0x0002_14F9, data2: 0, data3: 0, da
 const IID_PERSIST_FILE: GUID = GUID { data1: 0x0000_010B, data2: 0, data3: 0, data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
 
 /// A COM interface pointer released on drop.
-struct ComPtr(*mut c_void);
+pub(super) struct ComPtr(pub(super) *mut c_void);
 
 impl ComPtr {
-    unsafe fn vtbl<T>(&self) -> &T {
+    /// # Safety
+    /// The pointer is a COM object whose interface starts with the methods in `T`.
+    pub(super) unsafe fn vtbl<T>(&self) -> &T {
         // SAFETY: a COM object starts with a pointer to its vtable.
         unsafe { &**(self.0 as *const *const T) }
     }
@@ -206,5 +210,6 @@ mod tests {
     fn known_folders_resolve() {
         assert!(known_folder(KnownFolder::LocalAppData).is_some());
         assert!(known_folder(KnownFolder::Startup).is_some());
+        assert!(known_folder(KnownFolder::ProgramFiles).is_some_and(|path| path.contains("Program Files")));
     }
 }

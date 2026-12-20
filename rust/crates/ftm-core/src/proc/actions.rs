@@ -190,6 +190,23 @@ pub fn set_affinity(pid: u32, create_time: i64, mask: u64) -> Result<()> {
     Ok(())
 }
 
+/// Changes the affinity mask from `expected` to `mask`. Returns false, and changes nothing, when
+/// the process has another mask by now: somebody else has set it.
+pub fn swap_affinity(pid: u32, create_time: i64, expected: u64, mask: u64) -> Result<bool> {
+    let process = open_sampled(PROCESS_SET_INFORMATION, pid, create_time)?;
+    let (mut current, mut system) = (0usize, 0usize);
+    if unsafe { GetProcessAffinityMask(process.raw(), &mut current, &mut system) } == 0 {
+        return Err(Error::last());
+    }
+    if current as u64 != expected {
+        return Ok(false);
+    }
+    if unsafe { SetProcessAffinityMask(process.raw(), mask as usize) } == 0 {
+        return Err(Error::last());
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,7 +301,13 @@ mod tests {
         // A row of an earlier owner of the PID changes nothing.
         assert!(set_affinity(child.id(), created - 1, system_mask).is_err());
         assert!(set_priority(child.id(), created - 1, priority_class("Normal")).is_err());
+        assert!(swap_affinity(child.id(), created - 1, one_cpu, system_mask).is_err());
         assert_eq!(query_affinity_masks(child.id()).map(|masks| masks.0), Some(one_cpu));
+        // A mask somebody else has set since stays.
+        assert_eq!(swap_affinity(child.id(), created, system_mask, one_cpu), Ok(one_cpu == system_mask));
+        assert_eq!(query_affinity_masks(child.id()).map(|masks| masks.0), Some(one_cpu));
+        assert_eq!(swap_affinity(child.id(), created, one_cpu, system_mask), Ok(true));
+        assert_eq!(query_affinity_masks(child.id()).map(|masks| masks.0), Some(system_mask));
         let _ = child.kill();
         let _ = child.wait();
     }

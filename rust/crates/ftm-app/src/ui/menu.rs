@@ -3,7 +3,7 @@
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
 
@@ -24,8 +24,14 @@ impl Menu {
 
     /// Adds a command. Ampersands are shown literally rather than as accelerator marks.
     pub fn item(&self, id: u32, text: &str, enabled: bool) -> &Self {
+        self.check(id, text, false, enabled)
+    }
+
+    /// Adds a command that is on or off, with a check mark for on.
+    pub fn check(&self, id: u32, text: &str, checked: bool, enabled: bool) -> &Self {
         let text = to_wide(&text.replace('&', "&&"));
-        unsafe { AppendMenuW(self.0, MF_STRING | if enabled { 0 } else { MF_GRAYED }, id as usize, text.as_ptr()) };
+        let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED } | if checked { MF_CHECKED } else { 0 };
+        unsafe { AppendMenuW(self.0, flags, id as usize, text.as_ptr()) };
         self
     }
 

@@ -3,6 +3,7 @@
 //! never panics: this code runs elevated and reads buffers produced by the kernel, drivers
 //! and arbitrary files, so all parsing goes through bounds-checked readers.
 
+pub mod cores;
 pub mod errlog;
 pub mod format;
 pub mod perf;

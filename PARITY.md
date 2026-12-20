@@ -53,6 +53,7 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | UAC virtualization | Not possible yet | Token APIs candidate | Not implemented. |
 | Priority | Done | Snapshot base priority / SetPriorityClass | Setting may need elevation; like affinity, it is only changed on the process that was listed, not on a later owner of its PID. |
 | Affinity | Done | Get/SetProcessAffinityMask | Affinity dialog with per-CPU check boxes; re-read every 5-10 seconds per process and right after a change. |
+| Background cores | Done | SetProcessAffinityMask, found again by the mask | Not in Windows Task Manager. Keeps chosen programs and what they start on one half of a processor with two L3 caches while the PC is in use; see `docs/background-cores.md`. |
 | Handles/threads | Done | NtQuerySystemInformation snapshot | Per-process counts for every row. |
 | End process / End process tree | Done | OpenProcess + TerminateProcess, parent PID walk | Protected targets may deny access. The tree includes processes started while the question was open. |
 | Analyze wait chain | Not possible yet | Wait Chain Traversal API candidate | Not implemented. |
@@ -63,7 +64,8 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | Go to details for service process | Done | In-app navigation | Context menu jumps to Details when the service has a PID. |
 | Settings page | Done | JSON in LocalAppData | `%LocalAppData%\FastTaskMgrRust\settings.json`, in the .NET app's format; the first run copies the .NET app's settings (except "Always start as admin"), then the two are kept apart. |
 | Always on top | Done | HWND_TOPMOST | Stored setting. |
-| Minimize/hide behavior | Done | Window state + notification area icon | Hide-on-minimize with tray icon restore and exit; the icon comes back after Explorer restarts. |
+| Minimize/hide behavior | Done | Window state + notification area icon | Hide-on-minimize with tray icon restore and exit; the icon comes back after Explorer restarts. While background cores are on, closing the window hides it too. Hidden, the app runs at idle priority. |
+| Start with Windows | Done | HKCU Run entry, or a scheduled task to start as administrator | Opens in the notification area. The task is only made for a copy installed in Program Files. |
 | Theme light/dark/system | Done | App colors + uxtheme dark mode + DWM dark title bar | Follows the system setting live in System mode. |
 | Display scaling | Done | Per-monitor DPI v2 | Fonts and layout follow each monitor's scale. |
 | Confirm before ending process | Done | Stored setting | On by default; critical system processes always ask. |

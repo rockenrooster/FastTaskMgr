@@ -46,10 +46,33 @@ app to run as administrator). Uninstalling hands the shortcut back to Windows.
 - **Users:** processes, CPU and memory per signed-in user; disconnect and sign off.
 - **Services:** start, stop and restart, with the group column and go to details.
 - **Startup apps:** registry and Startup folder entries, and Store apps.
-- **Settings:** theme (light, dark or follow Windows), update speed, always on top, start as administrator, confirm
-  before ending a task, hide to the tray when minimized.
+- **Background cores** (off by default): keeps builds and other heavy work on one half of the processor while you use the
+  PC, so the screen stays smooth, and gives them all of it while you're away. See [below](#background-cores).
+- **Settings:** theme (light, dark or follow Windows), update speed, always on top, start with Windows, start as
+  administrator, confirm before ending a task, hide to the tray when minimized.
 - Dark mode throughout (title bar, menus, scroll bars, lists), sharp at every display scale.
 - Signed updates from GitHub Releases.
+
+## Background cores
+
+A heavy build can make the whole desktop stutter, even at idle priority: what runs short is not cores but memory
+bandwidth and cache. On a processor made of two halves with a cache each, keeping the build on one of them leaves the
+other to everything you are doing.
+
+Turn it on in Settings and choose the programs, or right-click one on the Processes page and pick *Keep on background
+cores*. It is enough to choose the one that starts the others: a terminal, a coding agent or a build tool. Then:
+
+- While you use the PC, these programs and everything they start run on the background half only.
+- When you lock the PC, the display turns off, or there has been no input for five minutes (adjustable), they get all
+  cores. The moment you are back they are limited again.
+- A program one of them opens, such as a browser or a game, gets all cores as soon as you use its window.
+- The app stays in the notification area when you close its window. The icon's menu can pause the limit for an hour.
+
+On a Ryzen 9 5950X, clean three-minute Rust builds made 12% of the screen's frames late, and 2% this way; they took 10%
+longer. Builds of 25 seconds went from 5.0% to 0.3% and took no longer (19 December 2026).
+
+It needs a processor with two L3 caches and at least 6 cores on each, such as a 12- or 16-core Ryzen. How it works, and
+what was measured, is in [docs/background-cores.md](docs/background-cores.md).
 
 ## How light it is
 

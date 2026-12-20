@@ -3,21 +3,15 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow, SetFocus};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, IDCANCEL, IDOK, IsDialogMessageW, MB_ICONERROR, MB_ICONWARNING, MB_OK, MSG, PostQuitMessage,
-    SW_SHOW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
-};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDOK, MB_ICONERROR, MB_ICONWARNING, MB_OK, WM_CLOSE, WM_COMMAND};
 
 use ftm_core::proc::actions;
 
 use crate::app::app;
 use crate::pages::common_message;
 use crate::ui::button::{self, ButtonKind};
-use crate::ui::theme::style_frame;
-use crate::ui::win::{self, PANEL_CLASS, WindowProc, message_box, move_window, rect};
+use crate::ui::win::{WindowProc, message_box, move_window};
 
 const ID_ALL: i32 = 50;
 const ID_CPU_BASE: i32 = 100;
@@ -121,22 +115,10 @@ pub fn show(owner: HWND, pid: u32, create_time: i64, name: &str) -> bool {
     let client_width = px(280).max(px(24) + columns * column_width);
     let client_height = px(44) + rows * row_height + px(56);
 
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let ex_style = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
-    let mut frame = rect(0, 0, client_width, client_height);
-    unsafe { AdjustWindowRectExForDpi(&mut frame, style, 0, ex_style, metrics.dpi) };
-    let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-    let mut owner_bounds = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    unsafe { GetWindowRect(owner, &mut owner_bounds) };
-    let left = owner_bounds.left + (owner_bounds.right - owner_bounds.left - width) / 2;
-    let top = owner_bounds.top + (owner_bounds.bottom - owner_bounds.top - height) / 2;
-
-    let title = format!("Processor affinity - {name} ({pid})");
-    let hwnd = win::create(PANEL_CLASS, &title, style, ex_style, rect(left, top, left + width, top + height), owner, dialog.clone());
+    let hwnd = super::create(owner, &format!("Processor affinity - {name} ({pid})"), client_width, client_height, dialog.clone());
     if hwnd.is_null() {
         return false;
     }
-    style_frame(hwnd, app().theme.get().dark);
 
     let all = button::create(hwnd, ID_ALL, "<All processors>", ButtonKind::Check);
     move_window(all, px(12), px(12), px(220), px(22));
@@ -157,28 +139,6 @@ pub fn show(owner: HWND, pid: u32, create_time: i64, name: &str) -> bool {
     move_window(cancel, client_width - px(8) - px(88), button_top, px(88), px(30));
     move_window(ok, client_width - px(8) - px(88) * 2 - px(6), button_top, px(88), px(30));
 
-    // Modal: the main window is disabled until the dialog closes.
-    unsafe {
-        EnableWindow(owner, 0);
-        ShowWindow(hwnd, SW_SHOW);
-        SetFocus(ok);
-        let mut msg: MSG = std::mem::zeroed();
-        while !dialog.done.get() {
-            let status = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
-            if status <= 0 {
-                // WM_QUIT: pass it on to the main loop once the dialog is gone.
-                PostQuitMessage(msg.wParam as i32);
-                break;
-            }
-            if IsDialogMessageW(hwnd, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        // Re-enable the owner first, or Windows activates some other application.
-        EnableWindow(owner, 1);
-        SetActiveWindow(owner);
-        DestroyWindow(hwnd);
-    }
+    super::run(owner, hwnd, ok, &dialog.done);
     dialog.applied.get()
 }

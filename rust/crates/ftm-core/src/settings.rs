@@ -98,6 +98,33 @@ pub struct TableSort {
     pub descending: bool,
 }
 
+/// A program by its file name, anywhere below a folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Program {
+    #[serde(deserialize_with = "null_as_default")]
+    pub folder: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub exe: String,
+}
+
+/// Which programs to keep on the background cores while the PC is in use (see [`crate::cores`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct BackgroundCores {
+    pub enabled: bool,
+    /// Minutes without keyboard or mouse input after which nobody is thought to be there.
+    pub away_minutes: i32,
+    #[serde(deserialize_with = "null_as_default")]
+    pub programs: Vec<Program>,
+}
+
+impl Default for BackgroundCores {
+    fn default() -> Self {
+        Self { enabled: false, away_minutes: 5, programs: Vec::new() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
@@ -122,6 +149,8 @@ pub struct Settings {
     pub table_sorts: BTreeMap<String, TableSort>,
     #[serde(deserialize_with = "null_as_default")]
     pub hidden_performance_items: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub background_cores: BackgroundCores,
     /// Unix time of the last finished update check, and the newer version it found.
     pub last_update_check: u64,
     pub newer_version: Option<String>,
@@ -153,6 +182,7 @@ impl Default for Settings {
             window_maximized: false,
             table_sorts: BTreeMap::new(),
             hidden_performance_items: Vec::new(),
+            background_cores: BackgroundCores::default(),
             last_update_check: 0,
             newer_version: None,
         }
@@ -231,6 +261,7 @@ impl Settings {
         }
         self.window_width = self.window_width.clamp(200, 16384);
         self.window_height = self.window_height.clamp(200, 16384);
+        self.background_cores.away_minutes = self.background_cores.away_minutes.clamp(1, 240);
     }
 
     pub fn to_json(&self) -> String {
@@ -421,6 +452,21 @@ mod tests {
         assert_eq!(settings.window_width, 200);
         assert!(settings.confirm_before_end_process);
         assert_eq!(Settings::parse("{}").expect("empty"), Settings::default());
+    }
+
+    #[test]
+    fn background_cores_are_off_until_turned_on() {
+        let off = Settings::parse(DOTNET_FILE).expect("parse").background_cores;
+        assert_eq!(off, BackgroundCores { enabled: false, away_minutes: 5, programs: Vec::new() });
+        let text = r#"{ "BackgroundCores": { "Enabled": true, "AwayMinutes": 0, "Programs": [{ "Folder": "C:\\Tools", "Exe": "make.exe" }, { "Exe": null }] } }"#;
+        let settings = Settings::parse(text).expect("parse");
+        assert!(settings.background_cores.enabled);
+        assert_eq!(settings.background_cores.away_minutes, 1);
+        assert_eq!(settings.background_cores.programs, [Program { folder: r"C:\Tools".into(), exe: "make.exe".into() }, Program::default()]);
+        assert_eq!(Settings::parse(&settings.to_json()).expect("reparse"), settings);
+        for text in [r#"{ "BackgroundCores": null }"#, r#"{ "BackgroundCores": { "Programs": null } }"#] {
+            assert_eq!(Settings::parse(text).expect("parse"), Settings::default());
+        }
     }
 
     #[test]

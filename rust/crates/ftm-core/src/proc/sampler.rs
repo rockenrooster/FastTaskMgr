@@ -524,6 +524,11 @@ fn native_architecture() -> &'static str {
     "x64"
 }
 
+/// A running process's program file; `None` when the process cannot be opened.
+pub fn image_path(pid: u32) -> Option<String> {
+    query_image_path(&open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid))
+}
+
 fn query_image_path(process: &Handle) -> Option<String> {
     if !process.is_valid() {
         return None;
@@ -597,6 +602,19 @@ fn query_command_line(process: &Handle) -> Option<String> {
     let text = data.get(start..start.checked_add(byte_length)?)?;
     let units: Vec<u16> = text.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
     Some(from_wide(&units))
+}
+
+/// The SID of the account this app runs as, as text ("S-1-5-21-...").
+pub fn own_user_sid() -> Option<String> {
+    sid_text(&query_user_sid(&open_process(PROCESS_QUERY_LIMITED_INFORMATION, std::process::id()))?)
+}
+
+/// Revision (1 byte), number of parts (1), authority (6, big-endian), then the parts (4 each).
+fn sid_text(sid: &[u8]) -> Option<String> {
+    let (revision, count) = (*sid.first()?, *sid.get(1)? as usize);
+    let authority = sid.get(2..8)?.iter().fold(0u64, |value, byte| value << 8 | *byte as u64);
+    let parts = sid.get(8..8 + count * 4)?.chunks_exact(4).map(|part| u32::from_le_bytes([part[0], part[1], part[2], part[3]]));
+    Some(parts.fold(format!("S-{revision}-{authority}"), |text, part| format!("{text}-{part}")))
 }
 
 fn query_user_sid(process: &Handle) -> Option<Vec<u8>> {
@@ -712,6 +730,15 @@ mod tests {
         assert!(mine.identity.path().is_some());
         assert!(mine.identity.user().is_none());
         assert!(!sampler.resolve_pending(false));
+    }
+
+    #[test]
+    fn sids_as_text() {
+        let administrators = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+        assert_eq!(sid_text(&administrators).as_deref(), Some("S-1-5-32-544"));
+        assert_eq!(sid_text(&administrators[..12]), None);
+        assert_eq!(sid_text(&[]), None);
+        assert!(own_user_sid().is_some_and(|sid| sid.starts_with("S-1-5-")));
     }
 
     #[test]

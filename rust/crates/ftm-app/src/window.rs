@@ -14,8 +14,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
+use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETMARGINS};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_F, VK_F5};
@@ -25,22 +26,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT,
     WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_SYSKEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    EVENT_SYSTEM_FOREGROUND, SC_CLOSE, WINEVENT_SKIPOWNPROCESS, WM_SYSCOMMAND, WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     UIS_SET, UISF_HIDEACCEL, UISF_HIDEFOCUS, WM_CHANGEUISTATE, WM_SYSCOLORCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_sys::core::GUID;
 use windows_sys::w;
 
+use ftm_core::cores::program_of;
 use ftm_core::perf::Detail;
 use ftm_core::proc::{ProcRow, SampleOptions};
 use ftm_core::settings::UNSET_POSITION;
 use ftm_core::update::Version;
 use ftm_core::win::{from_wide_ptr, to_wide};
 
-use crate::app::{WM_APP_SAMPLED, WM_APP_SENSORS, WM_APP_TASK, WM_APP_TRAY, WM_APP_UPDATES, app, drain_tasks};
+use crate::app::{WM_APP_CORES, WM_APP_SAMPLED, WM_APP_SENSORS, WM_APP_TASK, WM_APP_TRAY, WM_APP_UPDATES, app, drain_tasks};
+use crate::cores::{self, State};
 use crate::instance;
 use crate::pages::{Change, Needs, Page, PageKind, control_colors};
 use crate::sampler::{SampleRequest, SampleResult};
-use crate::tray;
+use crate::{priority, tray};
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::Menu;
 use crate::ui::paint::{paint_buffered, release_buffer, release_idle_buffer};
@@ -55,6 +59,8 @@ const ID_NAV_BASE: i32 = 1000;
 const ID_SEARCH: i32 = 900;
 const MENU_RESTORE: u32 = 1;
 const MENU_EXIT: u32 = 2;
+const MENU_PAUSE: u32 = 3;
+const MENU_STATUS: u32 = 4;
 
 /// Whether this session's display is off, on or dimmed (0, 1, 2).
 const GUID_SESSION_DISPLAY_STATUS: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
@@ -112,6 +118,12 @@ pub struct MainWindow {
     small_icon: HICON,
     taskbar_created: u32,
     tray_shown: Cell<bool>,
+    /// Started with Windows, and the window has not been asked for yet.
+    waits_in_tray: Cell<bool>,
+    /// Running at background priority, because the window is hidden.
+    background: Cell<bool>,
+    /// Tells which window comes to the front, while programs are limited.
+    front_hook: Cell<HWINEVENTHOOK>,
     exiting: Cell<bool>,
 }
 
@@ -145,6 +157,9 @@ impl MainWindow {
             small_icon,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             tray_shown: Cell::new(false),
+            waits_in_tray: Cell::new(false),
+            background: Cell::new(false),
+            front_hook: Cell::new(std::ptr::null_mut()),
             exiting: Cell::new(false),
         });
 
@@ -186,8 +201,23 @@ impl MainWindow {
         self.hwnd.get()
     }
 
-    /// Builds the start page, puts its first data in, and shows the window.
+    /// Opens the window for the first time.
     pub fn start(&self, kind: PageKind) {
+        self.open(kind);
+        self.begin_watching();
+    }
+
+    /// Started with Windows: only the notification area icon, until the window is asked for.
+    pub fn start_in_tray(&self) {
+        self.waits_in_tray.set(true);
+        self.apply_settings_to_window(); // shows the icon
+        self.begin_watching();
+        self.update_suspended();
+        self.run_in_background(true);
+    }
+
+    /// Builds the start page, puts its first data in, and shows the window.
+    fn open(&self, kind: PageKind) {
         self.expect_first_samples(kind);
         self.layout();
         self.show_page(kind);
@@ -198,6 +228,9 @@ impl MainWindow {
             RedrawWindow(self.hwnd(), std::ptr::null(), std::ptr::null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
         }
         dev::first_frame();
+    }
+
+    fn begin_watching(&self) {
         self.watch_visibility();
         self.update_timer();
         self.update_marker();
@@ -542,14 +575,17 @@ impl MainWindow {
     }
 
     fn apply_settings_to_window(&self) {
-        let (on_top, tray) = {
+        let (on_top, hide, background_cores) = {
             let settings = app().settings.borrow();
-            (settings.always_on_top, settings.hide_when_minimized)
+            (settings.always_on_top, settings.hide_when_minimized, settings.background_cores.clone())
         };
         unsafe {
             SetWindowPos(self.hwnd(), if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        self.set_tray(tray);
+        let cores = &app().cores;
+        cores.apply(self.hwnd(), &background_cores);
+        self.watch_use(cores.is_on());
+        self.set_tray(hide || cores.is_on() || self.waits_in_tray.get());
     }
 
     fn set_tray(&self, shown: bool) {
@@ -557,9 +593,42 @@ impl MainWindow {
             return;
         }
         if shown {
-            tray::show(self.hwnd(), self.small_icon, &instance::window_title());
+            self.show_tray();
         } else {
             tray::remove(self.hwnd());
+        }
+    }
+
+    /// Shows the icon, or brings its tooltip up to date. False when there is no notification area.
+    fn show_tray(&self) -> bool {
+        let title = instance::window_title();
+        let tip = cores::tooltip(app().cores.status().state).map_or_else(|| title.clone(), |state| format!("{title}\n{state}"));
+        tray::show(self.hwnd(), self.small_icon, &tip)
+    }
+
+    /// Follows what the background cores depend on: whether the session is locked, and whose
+    /// window is in front.
+    fn watch_use(&self, watch: bool) {
+        unsafe extern "system" fn came_to_front(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+            if let Some(pid) = program_of(hwnd) {
+                app().cores.in_front(pid);
+            }
+        }
+
+        let hook = self.front_hook.get();
+        if watch != hook.is_null() {
+            return; // nothing changes
+        }
+        unsafe {
+            if watch {
+                self.front_hook.set(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(came_to_front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
+                WTSRegisterSessionNotification(self.hwnd(), NOTIFY_FOR_THIS_SESSION);
+                app().cores.display_off(self.display_off.get());
+            } else {
+                UnhookWinEvent(hook);
+                self.front_hook.set(std::ptr::null_mut());
+                WTSUnRegisterSessionNotification(self.hwnd());
+            }
         }
     }
 
@@ -711,8 +780,31 @@ impl MainWindow {
         }
     }
 
+    /// Leaves only the notification area icon. False when there is none to come back from.
+    fn hide_to_tray(&self) -> bool {
+        if !self.show_tray() {
+            return false;
+        }
+        self.tray_shown.set(true);
+        unsafe { ShowWindow(self.hwnd(), SW_HIDE) };
+        self.run_in_background(true);
+        true
+    }
+
+    fn run_in_background(&self, background: bool) {
+        if self.background.replace(background) != background {
+            priority::set_background(background);
+        }
+    }
+
     fn restore(&self) {
         let hwnd = self.hwnd();
+        self.run_in_background(false);
+        if self.waits_in_tray.replace(false) {
+            request_first_samples(start_page());
+            self.open(start_page());
+            self.apply_settings_to_window(); // the icon may not be wanted from now on
+        }
         unsafe {
             ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
@@ -727,7 +819,8 @@ impl MainWindow {
         let hwnd = self.hwnd();
         let bounds = self.normal_bounds.get();
         let maximized = unsafe { IsZoomed(hwnd) != 0 || (IsIconic(hwnd) != 0 && self.restore_maximized.get()) };
-        {
+        // Never opened, the window has no state to remember: what was saved still holds.
+        if !self.waits_in_tray.get() {
             let mut settings = app().settings.borrow_mut();
             if bounds.right > bounds.left {
                 settings.window_left = bounds.left;
@@ -745,9 +838,23 @@ impl MainWindow {
 
     fn tray_menu(&self) {
         let menu = Menu::new();
+        let background_cores = &app().cores;
+        let state = background_cores.status().state;
+        if matches!(state, State::Limited | State::Away | State::Paused) {
+            let count = cores::processes(background_cores.count().unwrap_or(0));
+            let text = match state {
+                State::Limited => format!("{count} on background cores"),
+                State::Paused => format!("Paused: {count} with all cores"),
+                _ => format!("You're away: {count} with all cores"),
+            };
+            menu.item(MENU_STATUS, &text, false);
+            menu.item(MENU_PAUSE, if state == State::Paused { "Limit them again" } else { "Pause for 1 hour" }, true);
+            menu.separator();
+        }
         menu.item(MENU_RESTORE, "Restore", true).item(MENU_EXIT, "Exit", true);
         let (x, y) = win::cursor_screen();
         match menu.track(self.hwnd(), x, y) {
+            MENU_PAUSE => background_cores.pause(state != State::Paused),
             MENU_RESTORE => self.restore(),
             MENU_EXIT => self.exit(),
             _ => {}
@@ -827,8 +934,8 @@ impl WindowProc for MainWindow {
             return Some(0);
         }
         if msg == self.taskbar_created && msg != 0 && self.tray_shown.get() {
-            // Explorer restarted: the notification area forgot the icon.
-            tray::show(hwnd, self.small_icon, &instance::window_title());
+            // Explorer (re)started: the notification area forgot the icon, or was not there yet.
+            self.show_tray();
             return Some(0);
         }
 
@@ -842,9 +949,8 @@ impl WindowProc for MainWindow {
                 match wparam as u32 {
                     SIZE_MINIMIZED => {
                         let hide = app().settings.borrow().hide_when_minimized;
-                        // Never hide without an icon to come back from.
-                        if hide && tray::show(hwnd, self.small_icon, &instance::window_title()) {
-                            unsafe { ShowWindow(hwnd, SW_HIDE) };
+                        if hide {
+                            self.hide_to_tray();
                         }
                     }
                     SIZE_MAXIMIZED => self.restore_maximized.set(true),
@@ -959,6 +1065,15 @@ impl WindowProc for MainWindow {
                 }
                 Some(0)
             }
+            WM_APP_CORES => {
+                if self.tray_shown.get() {
+                    self.show_tray();
+                }
+                if let Some(page) = self.current_page() {
+                    page.changed(Change::Cores);
+                }
+                Some(0)
+            }
             WM_APP_TASK => {
                 drain_tasks();
                 Some(0)
@@ -976,10 +1091,21 @@ impl WindowProc for MainWindow {
                 let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
                 if setting.PowerSetting.data1 == GUID_SESSION_DISPLAY_STATUS.data1 && setting.DataLength >= 4 {
                     self.display_off.set(setting.Data[0] == 0);
+                    app().cores.display_off(self.display_off.get());
                     self.update_suspended();
                 }
                 Some(1)
             }
+            WM_WTSSESSION_CHANGE => {
+                // Also when another user's session is on the screen. Its end and unlocking come
+                // with codes of their own, which all mean that somebody is back.
+                app().cores.locked(matches!(wparam as u32, WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT));
+                Some(0)
+            }
+            // The close button, Alt+F4 and the window's menu. While programs are limited the app has
+            // to stay, so these only hide the window. WM_CLOSE itself still ends it: the
+            // uninstaller and Exit use that.
+            WM_SYSCOMMAND if wparam & 0xFFF0 == SC_CLOSE as usize && app().cores.is_on() => self.hide_to_tray().then_some(0),
             WM_SETTINGCHANGE => {
                 // SAFETY: when set, lParam names the changed setting area.
                 let area = if lparam == 0 { String::new() } else { unsafe { from_wide_ptr(lparam as *const u16) } };
@@ -1019,6 +1145,7 @@ impl WindowProc for MainWindow {
                 Some(0)
             }
             WM_DESTROY => {
+                self.watch_use(false);
                 if self.tray_shown.get() {
                     tray::remove(hwnd);
                 }
@@ -1085,6 +1212,25 @@ fn title_bar_on_screen(bounds: &RECT) -> bool {
     let mut state = (title_bar, false);
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(visit), &mut state as *mut (RECT, bool) as LPARAM) };
     state.1
+}
+
+/// The page to open first.
+pub fn start_page() -> PageKind {
+    let settings = app().settings.borrow();
+    page_to_open(settings.last_page.as_deref(), &settings.default_page)
+}
+
+/// The last page, if it is known, or else the one chosen in the settings.
+pub fn page_to_open(last: Option<&str>, default: &str) -> PageKind {
+    last.filter(|page| !page.trim().is_empty()).and_then(PageKind::from_name).or_else(|| PageKind::from_name(default)).unwrap_or(PageKind::Processes)
+}
+
+/// Asks for what the first frame shows, when the window is opened some time after the start.
+fn request_first_samples(kind: PageKind) {
+    if let Some(request) = first_request(kind) {
+        app().sampler.send(request);
+    }
+    app().perf_sampler.send(SampleRequest { perf: Some(Detail::Full), ..SampleRequest::default() });
 }
 
 /// The sample request sent before the window exists, so the first snapshot is taken while

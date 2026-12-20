@@ -4,11 +4,13 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod cores;
 mod dev;
 mod dialogs;
 mod instance;
 mod integration;
 mod pages;
+mod priority;
 mod sampler;
 mod tray;
 mod ui;
@@ -35,7 +37,6 @@ use ftm_core::win::{shell, to_wide};
 
 use crate::app::{App, WM_APP_SAMPLED, WM_APP_SENSORS, WM_APP_UPDATES};
 use crate::instance::{InstanceGuard, MAIN_CLASS};
-use crate::pages::PageKind;
 use crate::sampler::{SampleRequest, Sampler};
 use crate::ui::theme::{self, Metrics, Theme};
 use crate::ui::win::{PANEL_CLASS, instance as module_instance, register_class};
@@ -64,7 +65,9 @@ fn main() {
 fn uninstall() -> i32 {
     let exe_path = std::env::current_exe().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
     instance::close_running(&exe_path, std::time::Duration::from_secs(10));
-    match integration::set_task_manager_replacement(&exe_path, false) {
+    let starts_with_windows = integration::starts_with_windows(&exe_path);
+    let removed = if starts_with_windows { integration::set_start_with_windows(&exe_path, false, false) } else { Ok(()) };
+    match integration::set_task_manager_replacement(&exe_path, false).and(removed) {
         Ok(()) => 0,
         Err(error) => {
             errlog::write("Uninstall", &error.message);
@@ -89,6 +92,8 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.to_string();
         errlog::write("Panic", &message);
+        // Programs that are limited would stay so until they end.
+        cores::release_before_crash();
         let text = format!("{PRODUCT_NAME} hit an unexpected error and has to close.\n\n{message}\n\nDetails: {}", errlog::file_path().display());
         // On a thread of its own: the box dispatches messages, and handlers run by the thread that
         // panicked would find state still borrowed, panic again and abort before anyone read it.
@@ -102,11 +107,15 @@ fn install_panic_hook() {
 }
 
 fn run(args: &[String]) -> i32 {
-    let Some(guard) = InstanceGuard::acquire() else {
+    // Started with Windows: nothing is shown but the notification area icon.
+    let in_tray = args.iter().any(|arg| arg.eq_ignore_ascii_case(integration::TRAY_SWITCH));
+    let Some(guard) = InstanceGuard::acquire(in_tray) else {
         return 0;
     };
 
-    warm_up();
+    if !in_tray {
+        warm_up();
+    }
 
     let settings = Settings::load();
     // The slot stays taken while the question is on screen, so starting the app again does not ask
@@ -117,19 +126,15 @@ fn run(args: &[String]) -> i32 {
     }
 
     // The first snapshot is taken on the sampler thread while the window is being built.
-    let start_page = settings
-        .last_page
-        .as_deref()
-        .filter(|page| !page.trim().is_empty())
-        .and_then(PageKind::from_name)
-        .or_else(|| PageKind::from_name(&settings.default_page))
-        .unwrap_or(PageKind::Processes);
+    let start_page = window::page_to_open(settings.last_page.as_deref(), &settings.default_page);
     let sampler = Sampler::start("processes");
-    if let Some(request) = window::first_request(start_page) {
-        sampler.send(request);
-    }
     let perf_sampler = Sampler::start("performance");
-    perf_sampler.send(SampleRequest { perf: Some(Detail::Full), ..SampleRequest::default() });
+    if !in_tray {
+        if let Some(request) = window::first_request(start_page) {
+            sampler.send(request);
+        }
+        perf_sampler.send(SampleRequest { perf: Some(Detail::Full), ..SampleRequest::default() });
+    }
 
     let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
     unsafe { InitCommonControlsEx(&controls) };
@@ -157,7 +162,12 @@ fn run(args: &[String]) -> i32 {
     app.sensors.set_update_callback(move || post(main, WM_APP_SENSORS));
     app.updates.set_status_callback(move || post(main, WM_APP_UPDATES));
 
-    window.start(start_page);
+    if in_tray {
+        window.start_in_tray();
+    } else {
+        window.start(start_page);
+    }
+    integration::finish_start_with_windows();
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
@@ -172,6 +182,7 @@ fn run(args: &[String]) -> i32 {
             DispatchMessageW(&msg);
         }
     }
+    app.cores.stop();
     drop(guard);
     app::finish_service_actions();
     0

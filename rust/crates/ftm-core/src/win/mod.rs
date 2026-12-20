@@ -5,6 +5,7 @@ pub mod pdh;
 pub mod perflib;
 pub mod registry;
 pub mod shell;
+pub mod tasks;
 pub mod version;
 
 use std::cmp::Ordering;

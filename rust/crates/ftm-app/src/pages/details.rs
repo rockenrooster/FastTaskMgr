@@ -19,6 +19,7 @@ use ftm_core::win::{shell, to_wide};
 
 use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, TOOLBAR_HEIGHT, TOOLBAR_PADDING, BUTTON_HEIGHT, SortKey, Toolbar, common_message, has, number_contains, process_key};
 use crate::app::app;
+use crate::cores;
 use crate::dialogs::affinity;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
@@ -41,6 +42,7 @@ const MENU_AFFINITY: u32 = 3;
 const MENU_OPEN_LOCATION: u32 = 4;
 const MENU_PROPERTIES: u32 = 5;
 const MENU_SEARCH_ONLINE: u32 = 6;
+const MENU_CORES: u32 = 7;
 const MENU_PRIORITY_BASE: u32 = 100;
 
 static COLUMNS: [Column; 16] = [
@@ -319,8 +321,10 @@ impl DetailsPage {
         menu.item(MENU_END, "End process", has_selection)
             .item(MENU_END_TREE, "End process tree", has_selection)
             .submenu("Set priority", priorities, has_selection)
-            .item(MENU_AFFINITY, "Set affinity", has_selection)
-            .separator()
+            .item(MENU_AFFINITY, "Set affinity", has_selection);
+        let path = selected.as_ref().and_then(|(rows, index)| rows[*index].identity.path());
+        cores::add_menu_item(&menu, MENU_CORES, path);
+        menu.separator()
             .item(MENU_OPEN_LOCATION, "Open file location", has_path)
             .item(MENU_PROPERTIES, "Properties", has_path)
             .item(MENU_SEARCH_ONLINE, "Search online", has_selection);
@@ -330,6 +334,7 @@ impl DetailsPage {
             MENU_END => self.end_selected(),
             MENU_END_TREE => self.end_selected_tree(),
             MENU_AFFINITY => self.set_affinity(),
+            MENU_CORES => cores::toggle_program(app().main_hwnd(), path.unwrap_or("")),
             MENU_OPEN_LOCATION => self.command(ID_OPEN_LOCATION),
             MENU_PROPERTIES => self.command(ID_PROPERTIES),
             MENU_SEARCH_ONLINE => self.command(ID_SEARCH_ONLINE),

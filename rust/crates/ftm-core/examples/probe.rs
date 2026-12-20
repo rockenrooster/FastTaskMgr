@@ -4,6 +4,7 @@
 //!   cargo run --release --example probe -- perf [ticks]
 //!   cargo run --release --example probe -- procs
 //!   cargo run --release --example probe -- timing
+//!   cargo run --release --example probe -- cores   (changes nothing)
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -11,13 +12,15 @@ use std::time::{Duration, Instant};
 use ftm_core::perf::{Detail, PerfSampler};
 use ftm_core::proc::{ProcessSampler, SampleOptions};
 use ftm_core::win::pdh::PdhQuery;
-use ftm_core::{format, perf};
+use ftm_core::settings::Settings;
+use ftm_core::{cores, format, perf};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("procs") => procs(),
         Some("timing") => timing(),
+        Some("cores") => cores(),
         Some("sensors") => sensors_once(),
         Some("gpu") => print!("{}", perf::gpu::diagnostics()),
         _ => perf_compare(args.get(1).and_then(|ticks| ticks.parse().ok()).unwrap_or(6)),
@@ -276,6 +279,34 @@ fn timing() {
         spent += started.elapsed();
     }
     println!("steady perf sample:               {:>8.3} ms", spent.as_secs_f64() * 1000.0 / 10.0);
+}
+
+/// The processor's halves, and which running programs the saved rules match or have limited.
+fn cores() {
+    let Some(halves) = cores::Halves::read() else {
+        println!("no two halves: background cores are not offered on this processor");
+        return;
+    };
+    println!("all {:#x} | background {:#x} (CPUs {}) | away {:#x} (CPUs {})", halves.all, halves.background, cores::cpu_ranges(halves.background), halves.away, cores::cpu_ranges(halves.away));
+    let settings = Settings::load().background_cores;
+    println!("{settings:?}");
+    println!("idle for {:?}, full screen: {}", cores::idle_time(), cores::foreground_fills_screen());
+
+    let rules = cores::Rules::new(&settings.programs);
+    let mut sampler = ProcessSampler::new();
+    let mut rows = Vec::new();
+    sampler.sample(SampleOptions { resolve: true, details: true }, &mut rows);
+    for row in &rows {
+        let matches = row.identity.path().is_some_and(|path| rules.matches(path));
+        let mask = row.identity.affinity().unwrap_or(0);
+        if matches || (mask != 0 && mask != halves.all) {
+            let state = if mask == halves.background { "background" } else if mask == halves.away { "away" } else if mask == halves.all { "all cores" } else { "set by someone else" };
+            println!("{:>7} {:<28} {mask:#x} {state}{}", row.pid, row.name(), if matches { ", listed" } else { "" });
+        }
+    }
+    let started = Instant::now();
+    let count = cores::Engine::new(halves).count();
+    println!("{count} of {} processes carry a marker mask (counted in {:.1} ms)", rows.len(), started.elapsed().as_secs_f64() * 1000.0);
 }
 
 fn sensors_once() {

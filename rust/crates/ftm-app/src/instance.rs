@@ -51,10 +51,10 @@ pub struct InstanceGuard(HANDLE);
 
 impl InstanceGuard {
     /// Takes the slot; `None` when another copy is running, which has then been asked to show its
-    /// window. Owning the mutex is what counts, not that it exists: a copy that is closing, or
+    /// window, unless this one would not have shown one either (`quiet`). Owning the mutex is what counts, not that it exists: a copy that is closing, or
     /// has started an elevated one in its place, still has it for a moment. A holder without a
     /// window is starting or closing, so wait for it to become one or the other.
-    pub fn acquire() -> Option<InstanceGuard> {
+    pub fn acquire(quiet: bool) -> Option<InstanceGuard> {
         let name = to_wide(&mutex_name());
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut guard: Option<InstanceGuard> = None;
@@ -66,7 +66,7 @@ impl InstanceGuard {
             if guard.as_ref().is_some_and(InstanceGuard::take) {
                 return guard;
             }
-            if activate_existing() || Instant::now() >= deadline {
+            if (!quiet && activate_existing()) || Instant::now() >= deadline {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(25));

@@ -24,6 +24,7 @@ use ftm_core::startup::StartupRepository;
 use ftm_core::update::{UpdateService, Version};
 use ftm_core::users::WtsSession;
 
+use crate::cores::Cores;
 use crate::sampler::Sampler;
 use crate::ui::theme::{Metrics, Theme};
 use crate::window::MainWindow;
@@ -38,6 +39,8 @@ pub const WM_APP_UPDATES: u32 = WM_APP + 3;
 pub const WM_APP_TASK: u32 = WM_APP + 4;
 /// Notification area icon events.
 pub const WM_APP_TRAY: u32 = WM_APP + 5;
+/// The state of the background cores changed.
+pub const WM_APP_CORES: u32 = WM_APP + 6;
 
 type TaskDone = Box<dyn FnOnce(Box<dyn Any + Send>)>;
 type TaskResult = (u64, Box<dyn Any + Send>);
@@ -58,6 +61,7 @@ pub struct App {
     /// snapshot, and a stuck drive or display driver must not freeze the process list.
     pub perf_sampler: Sampler,
     pub sensors: Sensors,
+    pub cores: Cores,
     pub updates: Arc<UpdateService>,
     pub services: Arc<Mutex<ServiceRepository>>,
     pub startup: Arc<Mutex<StartupRepository>>,
@@ -91,6 +95,7 @@ impl App {
             sampler,
             perf_sampler,
             sensors: Sensors::new(),
+            cores: Cores::default(),
             updates: Arc::new(UpdateService::new(version)),
             services: Arc::new(Mutex::new(ServiceRepository::new())),
             startup: Arc::new(Mutex::new(StartupRepository::new())),

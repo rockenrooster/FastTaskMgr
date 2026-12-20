@@ -274,20 +274,46 @@ fn approved_state_value(current: Option<&[u8]>, enabled: bool, now_filetime: u64
     data
 }
 
+/// The command of the current user's Run entry of this name, unless the entry is disabled.
+pub fn run_entry(name: &str) -> Option<String> {
+    let command = open_run_key(StartupScope::CurrentUser, false)?.get_string(name)?;
+    is_approved(open_approved_key(StartupItemKind::Registry, StartupScope::CurrentUser).as_ref(), name).then_some(command)
+}
+
+/// Adds or replaces the current user's Run entry of this name and enables it; `None` removes it.
+pub fn set_run_entry(name: &str, command: Option<&str>) -> Result<()> {
+    let (kind, scope) = (StartupItemKind::Registry, StartupScope::CurrentUser);
+    if let Some(command) = command {
+        open_run_key(scope, true).ok_or_else(|| Error::win32(5))?.set_string(name, command)?;
+        return write_approved(kind, scope, name, true);
+    }
+    if let Ok(key) = RegKey::try_open(Hive::CurrentUser, RUN_KEY, View::Bits64, true) {
+        key.delete_value(name)?;
+    }
+    if let Ok(key) = RegKey::try_open(Hive::CurrentUser, &approved_sub_key(kind, scope), View::Bits64, true) {
+        key.delete_value(name)?;
+    }
+    Ok(())
+}
+
 fn write_approved_state(item: &StartupItem, enabled: bool) -> Result<()> {
+    write_approved(item.kind, item.scope, &item.entry_name, enabled)
+}
+
+fn write_approved(kind: StartupItemKind, scope: StartupScope, name: &str, enabled: bool) -> Result<()> {
     let current = {
-        let approved = open_approved_key(item.kind, item.scope);
-        if is_approved(approved.as_ref(), &item.entry_name) == enabled {
+        let approved = open_approved_key(kind, scope);
+        if is_approved(approved.as_ref(), name) == enabled {
             return Ok(());
         }
-        approved.and_then(|key| key.get_raw(&item.entry_name)).filter(|(kind, _)| *kind == TYPE_BINARY).map(|(_, data)| data)
+        approved.and_then(|key| key.get_raw(name)).filter(|(kind, _)| *kind == TYPE_BINARY).map(|(_, data)| data)
     };
 
     let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { GetSystemTimeAsFileTime(&mut now) };
     let now = ((now.dwHighDateTime as u64) << 32) | now.dwLowDateTime as u64;
     let data = approved_state_value(current.as_deref(), enabled, now);
-    RegKey::create(approved_hive(item.scope), &approved_sub_key(item.kind, item.scope), View::Bits64)?.set_raw(&item.entry_name, TYPE_BINARY, &data)
+    RegKey::create(approved_hive(scope), &approved_sub_key(kind, scope), View::Bits64)?.set_raw(name, TYPE_BINARY, &data)
 }
 
 fn restore_moved_value(item: &StartupItem) -> Result<()> {
@@ -398,6 +424,10 @@ fn file_stem(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, PoisonError};
+
+    /// One test changes the list that another reads twice.
+    static RUN_KEY_USE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn extracts_the_program_from_run_commands() {
@@ -441,6 +471,24 @@ mod tests {
     }
 
     #[test]
+    fn a_run_entry_comes_and_goes() {
+        let _turn = RUN_KEY_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        let name = format!("FastTaskMgrRust.Test{}", std::process::id());
+        assert_eq!(run_entry(&name), None);
+        set_run_entry(&name, Some(r#""C:\Tools\tool.exe" --tray"#)).expect("add");
+        assert_eq!(run_entry(&name).as_deref(), Some(r#""C:\Tools\tool.exe" --tray"#));
+        // Turned off on the Startup apps page or in Windows' Settings, and on again here.
+        write_approved(StartupItemKind::Registry, StartupScope::CurrentUser, &name, false).expect("disable");
+        assert_eq!(run_entry(&name), None);
+        set_run_entry(&name, Some("tool.exe")).expect("add again");
+        assert_eq!(run_entry(&name).as_deref(), Some("tool.exe"));
+        set_run_entry(&name, None).expect("remove");
+        set_run_entry(&name, None).expect("nothing left to remove");
+        assert_eq!(run_entry(&name), None);
+        assert!(open_approved_key(StartupItemKind::Registry, StartupScope::CurrentUser).and_then(|key| key.get_raw(&name)).is_none());
+    }
+
+    #[test]
     fn file_name_helpers() {
         assert_eq!(file_stem("Steam.lnk"), "Steam");
         assert_eq!(file_stem("archive.tar.gz"), "archive.tar");
@@ -452,6 +500,7 @@ mod tests {
 
     #[test]
     fn listing_is_sorted_and_self_consistent() {
+        let _turn = RUN_KEY_USE.lock().unwrap_or_else(PoisonError::into_inner);
         let mut repository = StartupRepository::new();
         let items = repository.list();
         assert!(items.windows(2).all(|pair| cmp_ignore_case(&pair[0].name, &pair[1].name).is_le()));

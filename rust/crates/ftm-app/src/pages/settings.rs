@@ -9,20 +9,23 @@ use windows_sys::Win32::Graphics::Gdi::{DT_CALCRECT, DT_EDITCONTROL, DT_LEFT, DT
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, GetScrollInfo, GetWindowRect, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, GetScrollInfo, GetWindowRect, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
     SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE,
     SetTimer, WHEEL_DELTA, WM_COMMAND, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_TABSTOP,
     WS_VISIBLE, WS_VSCROLL,
 };
 use windows_sys::w;
 
-use ftm_core::settings::{PAGES, UpdateSpeed};
+use ftm_core::cores::cpu_ranges;
+use ftm_core::settings::{BackgroundCores, PAGES, Program, UpdateSpeed};
 use ftm_core::{PRODUCT_NAME, format};
 use ftm_core::update::UpdateCheckResult;
 use ftm_core::win::to_wide;
 
 use super::{Change, Page, PageKind, common_message};
 use crate::app::{app, run_task};
+use crate::cores::{self, State};
+use crate::dialogs::programs;
 use crate::integration;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::gdi::rgb;
@@ -33,6 +36,7 @@ use crate::ui::win::{self, PANEL_CLASS, WindowProc, client_size, create_control,
 const ID_DEFAULT_PAGE: i32 = 101;
 const ID_UPDATE_SPEED: i32 = 102;
 const ID_THEME: i32 = 103;
+const ID_AWAY: i32 = 104;
 const ID_ALWAYS_ON_TOP: i32 = 110;
 const ID_MINIMIZE_ON_USE: i32 = 111;
 const ID_HIDE_WHEN_MINIMIZED: i32 = 112;
@@ -40,19 +44,25 @@ const ID_CONFIRM_END: i32 = 113;
 const ID_CONFIRM_EFFICIENCY: i32 = 114;
 const ID_ALWAYS_ADMIN: i32 = 115;
 const ID_REPLACE_TASK_MANAGER: i32 = 116;
+const ID_CORES: i32 = 117;
+const ID_START_WITH_WINDOWS: i32 = 118;
 const ID_INSTALL: i32 = 120;
 const ID_CHECK_UPDATES: i32 = 121;
 const ID_DOWNLOAD_UPDATE: i32 = 122;
 const ID_SAVE: i32 = 123;
+const ID_PROGRAMS: i32 = 124;
 
 const TIMER_SPINNER: usize = 1;
 const TIMER_SAVE_STATUS: usize = 2;
 const THEMES: [&str; 3] = ["System", "Light", "Dark"];
+const AWAY_MINUTES: [i32; 7] = [1, 2, 5, 10, 15, 30, 60];
 
 struct Controls {
     default_page: HWND,
     update_speed: HWND,
     theme: HWND,
+    away: HWND,
+    programs: HWND,
     checks: Vec<(i32, HWND)>,
     install: HWND,
     check_updates: HWND,
@@ -78,6 +88,9 @@ struct Texts {
     save_status: String,
     save_success: bool,
     busy: bool,
+    cores: String,
+    programs: String,
+    cores_now: String,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +119,10 @@ pub struct SettingsPage {
     scroll: Cell<i32>,
     spinner_frame: Cell<u32>,
     spinner_running: Cell<bool>,
+    /// The list as edited; it is used once the settings are saved.
+    programs: RefCell<Vec<Program>>,
+    /// What the away list offers.
+    minutes: RefCell<Vec<i32>>,
 }
 
 impl SettingsPage {
@@ -119,6 +136,8 @@ impl SettingsPage {
             scroll: Cell::new(0),
             spinner_frame: Cell::new(0),
             spinner_running: Cell::new(false),
+            programs: RefCell::new(Vec::new()),
+            minutes: RefCell::new(AWAY_MINUTES.to_vec()),
         });
         let hwnd = win::create(PANEL_CLASS, "", WS_CHILD | WS_CLIPCHILDREN | WS_VSCROLL, WS_EX_CONTROLPARENT, rect(0, 0, 0, 0), parent, page.clone());
         page.hwnd.set(hwnd);
@@ -140,6 +159,8 @@ impl SettingsPage {
             (ID_HIDE_WHEN_MINIMIZED, "Hide when minimized"),
             (ID_CONFIRM_END, "Confirm before ending process"),
             (ID_CONFIRM_EFFICIENCY, "Confirm before efficiency mode"),
+            (ID_CORES, "Keep chosen programs on the background cores while I use the PC"),
+            (ID_START_WITH_WINDOWS, "Start with Windows, in the notification area"),
             (ID_ALWAYS_ADMIN, "Always start as admin"),
             (ID_REPLACE_TASK_MANAGER, replace_task_manager.as_str()),
         ];
@@ -147,6 +168,8 @@ impl SettingsPage {
             default_page: combo(ID_DEFAULT_PAGE, &PAGES),
             update_speed: combo(ID_UPDATE_SPEED, &speeds),
             theme: combo(ID_THEME, &THEMES),
+            away: combo(ID_AWAY, &[]),
+            programs: button::create(hwnd, ID_PROGRAMS, "Choose programs...", ButtonKind::Tool),
             checks: checks.iter().map(|(id, text)| (*id, button::create(hwnd, *id, text, ButtonKind::Check))).collect(),
             install: button::create(hwnd, ID_INSTALL, &format!("Install {PRODUCT_NAME}"), ButtonKind::Tool),
             check_updates: button::create(hwnd, ID_CHECK_UPDATES, "Check for updates", ButtonKind::Tool),
@@ -178,11 +201,67 @@ impl SettingsPage {
             (ID_CONFIRM_END, settings.confirm_before_end_process),
             (ID_CONFIRM_EFFICIENCY, settings.confirm_before_efficiency_mode),
             (ID_ALWAYS_ADMIN, settings.always_start_as_admin),
+            (ID_CORES, settings.background_cores.enabled && app.cores.halves().is_some()),
+            (ID_START_WITH_WINDOWS, integration::starts_with_windows(&app.exe_path)),
             (ID_REPLACE_TASK_MANAGER, integration::is_task_manager_replaced(&app.exe_path)),
         ];
         for (id, value) in values {
             button::set_checked(controls.check(id), value);
         }
+
+        // A time set by hand in the file is offered too.
+        let BackgroundCores { away_minutes, programs, .. } = settings.background_cores;
+        let mut minutes = AWAY_MINUTES.to_vec();
+        if let Err(index) = minutes.binary_search(&away_minutes) {
+            minutes.insert(index, away_minutes);
+        }
+        send(controls.away, CB_RESETCONTENT, 0, 0);
+        for minutes in &minutes {
+            let text = format!("{minutes} minute{}", if *minutes == 1 { "" } else { "s" });
+            send(controls.away, CB_ADDSTRING, 0, to_wide(&text).as_ptr() as isize);
+        }
+        select(controls.away, minutes.iter().position(|minutes| *minutes == away_minutes));
+        *self.minutes.borrow_mut() = minutes;
+        *self.programs.borrow_mut() = programs;
+    }
+
+    fn edit_programs(&self) {
+        let programs = self.programs.borrow().clone();
+        if let Some(changed) = programs::show(app().main_hwnd(), programs) {
+            if let Some(controls) = self.controls.get().filter(|_| !changed.is_empty() && self.programs.borrow().is_empty()) {
+                button::set_checked(controls.check(ID_CORES), true); // what else is the list for
+            }
+            *self.programs.borrow_mut() = changed;
+            self.refresh_cores_texts();
+            self.relayout();
+        }
+    }
+
+    /// Describes the background cores as they are, and the list as edited.
+    fn refresh_cores_texts(&self) {
+        let cores = &app().cores;
+        let programs = self.programs.borrow();
+        let mut texts = self.texts.borrow_mut();
+        let Some(halves) = cores.halves() else {
+            texts.cores = "Not available here. This needs a processor with two L3 caches and at least 6 cores on each, such as a 12- or 16-core Ryzen.".into();
+            return;
+        };
+        let cpus = cpu_ranges(halves.background);
+        texts.cores = format!("CPUs {cpus}. What these programs start runs there too, so the rest of the PC stays smooth.");
+        texts.programs = if programs.is_empty() { "None chosen yet.".into() } else { programs.iter().map(|program| program.exe.as_str()).collect::<Vec<_>>().join(", ") };
+        let status = cores.status();
+        let now = match status.state {
+            State::Off => "Off.".to_string(),
+            State::Limited if app().settings.borrow().background_cores.programs.is_empty() => "On, but no programs are chosen.".into(),
+            State::Limited => format!("On: the programs run on CPUs {cpus}."),
+            State::Away => "The programs have all cores, because nobody is using the PC.".into(),
+            State::Paused => "Paused: the programs have all cores for now.".into(),
+            State::Elsewhere => format!("Another copy of {PRODUCT_NAME} is doing this."),
+        };
+        texts.cores_now = match status.denied {
+            0 => now,
+            denied => format!("{now} {} could not be changed: running as administrator, unlike {PRODUCT_NAME}.", cores::processes(denied)),
+        };
     }
 
     fn selected(combo: HWND) -> usize {
@@ -206,8 +285,16 @@ impl SettingsPage {
             settings.always_start_as_admin = checked(ID_ALWAYS_ADMIN);
             settings.confirm_before_end_process = checked(ID_CONFIRM_END);
             settings.confirm_before_efficiency_mode = checked(ID_CONFIRM_EFFICIENCY);
+            if app.cores.halves().is_some() {
+                settings.background_cores.enabled = checked(ID_CORES);
+            }
+            settings.background_cores.programs = self.programs.borrow().clone();
+            if let Some(minutes) = self.minutes.borrow().get(Self::selected(controls.away)) {
+                settings.background_cores.away_minutes = *minutes;
+            }
         }
         let saved = app.window().apply_settings();
+        let start_saved = self.apply_start_with_windows(checked(ID_START_WITH_WINDOWS), checked(ID_ALWAYS_ADMIN));
 
         // The registry key is only touched when the choice changed: writing it needs
         // elevation, and an unconditional write made every unelevated save report an error.
@@ -215,7 +302,7 @@ impl SettingsPage {
         let integration_saved = replace == integration::is_task_manager_replaced(&app.exe_path) || self.apply_task_manager_replacement(replace);
         if !saved {
             self.show_save_status("Could not write the settings file; changes last until exit", false);
-        } else if integration_saved {
+        } else if integration_saved && start_saved {
             self.show_save_status("Saved", true);
         } else {
             self.show_save_status("Saved app settings; integration unchanged", false);
@@ -224,6 +311,22 @@ impl SettingsPage {
         if checked(ID_ALWAYS_ADMIN) && !ftm_core::win::shell::is_administrator() {
             message_box(self.hwnd.get(), &format!("{PRODUCT_NAME} will request administrator rights the next time it starts."), PRODUCT_NAME, MB_OK | MB_ICONINFORMATION);
         }
+    }
+
+    fn apply_start_with_windows(&self, enabled: bool, as_admin: bool) -> bool {
+        let exe_path = &app().exe_path;
+        if !enabled && !integration::starts_with_windows(exe_path) {
+            return true;
+        }
+        let Err(error) = integration::set_start_with_windows(exe_path, enabled, as_admin) else {
+            return true;
+        };
+        if let Some(controls) = self.controls.get() {
+            button::set_checked(controls.check(ID_START_WITH_WINDOWS), integration::starts_with_windows(exe_path));
+        }
+        let message = if error.is_access_denied() { format!("Run {PRODUCT_NAME} as administrator to change how it starts with Windows.") } else { error.message };
+        message_box(self.hwnd.get(), &message, PRODUCT_NAME, MB_OK | MB_ICONWARNING);
+        false
     }
 
     fn apply_task_manager_replacement(&self, enabled: bool) -> bool {
@@ -462,13 +565,31 @@ impl SettingsPage {
             }
         });
 
+        let button_height = px(32);
+        let offered = app().cores.halves().is_some();
+        win::show(controls.programs, offered);
+        win::show(controls.away, offered);
+        unsafe { EnableWindow(controls.check(ID_CORES), offered as i32) };
+        section("Background cores", &mut y, &mut layout, &mut |row_y, layout| {
+            check_row(controls.check(ID_CORES), row_y);
+            info_row("Cores", &texts.cores, row_y, layout);
+            if !offered {
+                return;
+            }
+            info_row("Programs", &texts.programs, row_y, layout);
+            place(controls.programs, inner_left + px(112), *row_y, button::preferred_width(controls.programs), button_height);
+            *row_y += button_height + px(4);
+            combo_row(controls.away, "All cores once I'm away for", row_y, layout);
+            info_row("Now", &texts.cores_now, row_y, layout);
+            info_row("Window", "While this is on, closing the window leaves the app running in the notification area.", row_y, layout);
+        });
+
         section("Windows Integration", &mut y, &mut layout, &mut |row_y, _| {
-            for id in [ID_ALWAYS_ADMIN, ID_REPLACE_TASK_MANAGER] {
+            for id in [ID_START_WITH_WINDOWS, ID_ALWAYS_ADMIN, ID_REPLACE_TASK_MANAGER] {
                 check_row(controls.check(id), row_y);
             }
         });
 
-        let button_height = px(32);
         let spinner_size = px(20);
         section("Installation", &mut y, &mut layout, &mut |row_y, layout| {
             info_row("State", &texts.install_state, row_y, layout);
@@ -638,6 +759,7 @@ impl WindowProc for SettingsPage {
                     Some(ID_CHECK_UPDATES) => self.check_for_updates(),
                     Some(ID_DOWNLOAD_UPDATE) => self.download_and_install(false),
                     Some(ID_INSTALL) => self.download_and_install(true),
+                    Some(ID_PROGRAMS) => self.edit_programs(),
                     Some(id) => {
                         if let Some(controls) = self.controls.get() {
                             let check = controls.check(id);
@@ -713,6 +835,7 @@ impl Page for SettingsPage {
 
     fn activate(&self) {
         self.load_controls();
+        self.refresh_cores_texts();
         self.texts.borrow_mut().save_status.clear();
         self.refresh_update_texts();
         let updates = &app().updates;
@@ -727,15 +850,20 @@ impl Page for SettingsPage {
     }
 
     fn changed(&self, change: Change) {
-        if change == Change::Updates {
-            self.refresh_update_texts();
+        match change {
+            Change::Updates => self.refresh_update_texts(),
+            Change::Cores => {
+                self.refresh_cores_texts();
+                self.relayout();
+            }
+            _ => {}
         }
     }
 
     fn apply_theme(&self) {
         if let Some(controls) = self.controls.get() {
             let dark = app().theme.get().dark;
-            for combo in [controls.default_page, controls.update_speed, controls.theme] {
+            for combo in [controls.default_page, controls.update_speed, controls.theme, controls.away] {
                 style_control(combo, dark, ControlStyle::Field);
             }
         }
@@ -746,7 +874,7 @@ impl Page for SettingsPage {
     fn apply_dpi(&self, _old_dpi: u32, _new_dpi: u32) {
         if let Some(controls) = self.controls.get() {
             let font = app().metrics.get().font;
-            for combo in [controls.default_page, controls.update_speed, controls.theme] {
+            for combo in [controls.default_page, controls.update_speed, controls.theme, controls.away] {
                 set_font(combo, font);
             }
         }

@@ -7,10 +7,13 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Threading::SetThreadPriority;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use ftm_core::perf::{Detail, PerfSample, PerfSampler};
@@ -44,6 +47,7 @@ pub struct Sampler {
     requests: Sender<SampleRequest>,
     results: Receiver<SampleResult>,
     target: Arc<AtomicUsize>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Sampler {
@@ -53,8 +57,15 @@ impl Sampler {
         let (result_sender, results) = channel::<SampleResult>();
         let target = Arc::new(AtomicUsize::new(0));
         let thread_target = Arc::clone(&target);
-        let _ = std::thread::Builder::new().name(name.into()).spawn(move || run(&request_receiver, &result_sender, &thread_target));
-        Sampler { requests, results, target }
+        let thread = std::thread::Builder::new().name(name.into()).spawn(move || run(&request_receiver, &result_sender, &thread_target)).ok();
+        Sampler { requests, results, target, thread }
+    }
+
+    /// For [`crate::priority`].
+    pub fn set_thread_priority(&self, priority: i32) {
+        if let Some(thread) = &self.thread {
+            unsafe { SetThreadPriority(thread.as_raw_handle(), priority) };
+        }
     }
 
     pub fn set_target(&self, hwnd: HWND) {
