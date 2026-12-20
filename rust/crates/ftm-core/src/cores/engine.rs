@@ -609,12 +609,12 @@ mod tests {
         let started = Command::new("schtasks.exe").args(["/run", "/tn", &name]).creation_flags(NO_WINDOW).output().expect("schtasks");
         assert!(started.status.success(), "{started:?}");
 
-        let find = |exe: &str, parent: Option<u32>| {
+        let find = |exe: &str, parent: Option<(u32, i64)>| {
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 let mut snapshot = Snapshot::new();
                 assert!(snapshot.read());
-                let found = snapshot.processes().find(|process| from_wide(process.name).eq_ignore_ascii_case(exe) && parent.is_none_or(|parent| process.parent_pid == parent)).map(|process| (process.pid, process.session_id));
+                let found = snapshot.processes().find(|process| from_wide(process.name).eq_ignore_ascii_case(exe) && parent.is_none_or(|(pid, created)| process.parent_pid == pid && process.create_time >= created)).map(|process| (process.pid, process.create_time, process.session_id));
                 if let Some(found) = found.filter(|found| parent.is_some() || image_path(found.0).is_some_and(|path| path.eq_ignore_ascii_case(&service))) {
                     return found;
                 }
@@ -622,8 +622,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        let (pid, session) = find("kopia.exe", None);
-        let (child, _) = find("ping.exe", Some(pid));
+        let (pid, created, session) = find("kopia.exe", None);
+        let (child, ..) = find("ping.exe", Some((pid, created)));
         assert_eq!(session, 0, "runs where the services are");
 
         crate::win::privilege::turn_off_for_tests();

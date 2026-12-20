@@ -220,6 +220,25 @@ mod tests {
         rows
     }
 
+    fn sample_until(expected: &str, reached: impl Fn(&[ProcRow]) -> bool) -> Vec<ProcRow> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rows = sample();
+            if reached(&rows) {
+                return rows;
+            }
+            assert!(std::time::Instant::now() < deadline, "{expected}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The command prompts this one started. The parent's PID alone does not tell: a process
+    /// whose parent has ended goes on naming a PID that this one may have got since.
+    fn cmds_started_by(parent: u32, rows: &[ProcRow]) -> Vec<(u32, i64)> {
+        let created = rows.iter().find(|row| row.pid == parent).expect("parent listed").create_time;
+        rows.iter().filter(|row| row.parent_pid == parent && row.create_time >= created && row.name().eq_ignore_ascii_case("cmd")).map(|row| (row.pid, row.create_time)).collect()
+    }
+
     #[test]
     fn critical_names_ignore_case() {
         assert!(is_critical("LSASS"));
@@ -247,17 +266,13 @@ mod tests {
     fn end_process_tree_ends_descendants() {
         // cmd starts a second cmd that waits on stdin; ending the tree must end both.
         let mut parent = Command::new("cmd.exe").args(["/c", "cmd.exe /c pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().expect("spawn");
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let rows = sample();
+        let rows = sample_until("the second cmd should have started", |rows| !cmds_started_by(parent.id(), rows).is_empty());
         let row = rows.iter().find(|row| row.pid == parent.id()).expect("parent listed");
-        let children: Vec<u32> = rows.iter().filter(|candidate| candidate.parent_pid == row.pid).map(|candidate| candidate.pid).collect();
-        assert!(!children.is_empty(), "the nested cmd should be running");
+        let started = cmds_started_by(row.pid, &rows);
 
         assert!(end_process_tree(row, &rows).is_empty());
         assert!(parent.wait().is_ok());
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let after = sample();
-        assert!(children.iter().all(|pid| !after.iter().any(|candidate| candidate.pid == *pid && candidate.parent_pid == row.pid)));
+        sample_until("the second cmd should have ended", |rows| !rows.iter().any(|row| started.contains(&(row.pid, row.create_time))));
     }
 
     #[test]
@@ -267,24 +282,15 @@ mod tests {
         let mut parent = Command::new("cmd.exe").args(["/c", "set /p line= & cmd.exe /c pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().expect("spawn");
         let rows = sample();
         let row = rows.iter().find(|row| row.pid == parent.id()).expect("parent listed");
-        let child_of_parent = |rows: &[ProcRow]| rows.iter().find(|candidate| candidate.parent_pid == row.pid && candidate.create_time >= row.create_time && candidate.name().eq_ignore_ascii_case("cmd")).map(|candidate| (candidate.pid, candidate.create_time));
-        assert!(child_of_parent(&rows).is_none());
+        assert!(cmds_started_by(row.pid, &rows).is_empty());
 
         parent.stdin.as_mut().expect("stdin").write_all(b"go\r\n").expect("write");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let child = loop {
-            if let Some(child) = child_of_parent(&sample()) {
-                break child;
-            }
-            assert!(std::time::Instant::now() < deadline, "the second cmd should have started");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+        let started = cmds_started_by(row.pid, &sample_until("the second cmd should have started", |rows| !cmds_started_by(row.pid, rows).is_empty()));
 
         // As in the app: the question was asked about the old rows.
         assert!(end_process_tree(row, &rows).is_empty());
         assert!(parent.wait().is_ok());
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(!sample().iter().any(|candidate| (candidate.pid, candidate.create_time) == child));
+        sample_until("the second cmd should have ended", |rows| !rows.iter().any(|row| started.contains(&(row.pid, row.create_time))));
     }
 
     #[test]
