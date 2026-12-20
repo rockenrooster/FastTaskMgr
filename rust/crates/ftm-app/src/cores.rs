@@ -175,21 +175,21 @@ pub fn release_before_crash() {
 /// Only one copy of this app may limit programs in a session: a development build and the
 /// installed app would keep undoing each other's work.
 struct Slot {
+    name: Vec<u16>,
     mutex: Handle,
     owned: bool,
 }
 
 impl Slot {
-    fn new() -> Slot {
-        // Null when the other copy runs as administrator and this one does not.
-        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, to_wide(&format!("Local\\{PRODUCT_ID}.BackgroundCores")).as_ptr()) };
-        Slot { mutex: Handle::new(mutex), owned: false }
+    fn new(name: &str) -> Slot {
+        Slot { name: to_wide(&format!("Local\\{PRODUCT_ID}.{name}")), mutex: Handle::invalid(), owned: false }
     }
 
     /// Takes the slot if it is free. It belongs to the calling thread.
     fn take(&mut self) -> bool {
         if !self.mutex.is_valid() {
-            *self = Slot::new();
+            // Null when the other copy runs as administrator and this one does not.
+            self.mutex = Handle::new(unsafe { CreateMutexW(std::ptr::null(), 0, self.name.as_ptr()) });
         }
         self.owned = self.owned || (self.mutex.is_valid() && matches!(unsafe { WaitForSingleObject(self.mutex.raw(), 0) }, WAIT_OBJECT_0 | WAIT_ABANDONED));
         self.owned
@@ -241,7 +241,7 @@ impl Limiter {
     fn run(mut self, commands: &Receiver<Command>) {
         // Backup programs and the like run as services.
         let _services = ServiceAccess::for_this_thread();
-        let mut slot = Slot::new();
+        let mut slot = Slot::new("BackgroundCores");
         loop {
             let mut wait = self.next_pass.saturating_duration_since(Instant::now());
             if self.away == Some(true) {
@@ -416,11 +416,14 @@ mod tests {
 
     #[test]
     fn one_copy_at_a_time() {
-        let mut first = Slot::new();
+        // Not the app's own slot: an installed copy may well have that one.
+        let name = format!("BackgroundCores.test{}", std::process::id());
+        let another_copy = || std::thread::scope(|scope| scope.spawn(|| Slot::new(&name).take()).join().expect("thread"));
+        let mut first = Slot::new(&name);
         assert!(first.take() && first.take());
-        std::thread::spawn(|| assert!(!Slot::new().take(), "taken by another copy")).join().expect("thread");
+        assert!(!another_copy(), "taken");
         drop(first);
-        std::thread::spawn(|| assert!(Slot::new().take(), "free again")).join().expect("thread");
+        assert!(another_copy(), "free again");
     }
 
     #[test]
