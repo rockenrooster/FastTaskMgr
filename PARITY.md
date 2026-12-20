@@ -53,7 +53,7 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | UAC virtualization | Not possible yet | Token APIs candidate | Not implemented. |
 | Priority | Done | Snapshot base priority / SetPriorityClass | Setting may need elevation; like affinity, it is only changed on the process that was listed, not on a later owner of its PID. |
 | Affinity | Done | Get/SetProcessAffinityMask | Affinity dialog with per-CPU check boxes; re-read every 5-10 seconds per process and right after a change. |
-| Background cores | Done | SetProcessAffinityMask, found again by the mask | Not in Windows Task Manager. Keeps chosen programs and what they start on one half of a processor with two L3 caches while the PC is in use; see `docs/background-cores.md`. |
+| Background cores | Done | SetProcessAffinityMask, found again by the mask | Not in Windows Task Manager. Keeps chosen programs and what they start on one half of a processor with two L3 caches while the PC is in use, and suggests programs by what they are and the processor time they use; see `docs/background-cores.md`. |
 | Handles/threads | Done | NtQuerySystemInformation snapshot | Per-process counts for every row. |
 | End process / End process tree | Done | OpenProcess + TerminateProcess, parent PID walk | Protected targets may deny access. The tree includes processes started while the question was open. |
 | Analyze wait chain | Not possible yet | Wait Chain Traversal API candidate | Not implemented. |

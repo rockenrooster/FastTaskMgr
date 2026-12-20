@@ -5,6 +5,7 @@
 //!   cargo run --release --example probe -- procs
 //!   cargo run --release --example probe -- timing
 //!   cargo run --release --example probe -- cores   (changes nothing)
+//!   cargo run --release --example probe -- suggest (programs that could go on the background cores)
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ fn main() {
         Some("procs") => procs(),
         Some("timing") => timing(),
         Some("cores") => cores(),
+        Some("suggest") => suggest(),
         Some("sensors") => sensors_once(),
         Some("gpu") => print!("{}", perf::gpu::diagnostics()),
         _ => perf_compare(args.get(1).and_then(|ticks| ticks.parse().ok()).unwrap_or(6)),
@@ -307,6 +309,16 @@ fn cores() {
     let started = Instant::now();
     let count = cores::Engine::new(halves).count();
     println!("{count} of {} processes carry a marker mask (counted in {:.1} ms)", rows.len(), started.elapsed().as_secs_f64() * 1000.0);
+}
+
+fn suggest() {
+    let started = Instant::now();
+    let list = cores::candidates(&Settings::load().background_cores.programs, None);
+    println!("looked for {:.1} ms; processor time since the programs started", started.elapsed().as_secs_f64() * 1000.0);
+    for candidate in list {
+        let mark = if candidate.listed { "listed" } else if candidate.is_recommended() { "recommended" } else { "" };
+        println!("{:<28} {:<15} {:>7.1} ms/s  {mark:<12} {}", candidate.program.exe, candidate.kind.map_or("", cores::Kind::text), candidate.ms_per_second, candidate.program.folder);
+    }
 }
 
 fn sensors_once() {

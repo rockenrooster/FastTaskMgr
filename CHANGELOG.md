@@ -6,6 +6,13 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+### Added
+- Background cores: "Choose programs..." is now a list to tick, with suggestions. It recommends AI agents, backup and sync programs, build tools and other long jobs it finds running, and also offers whatever else is busy without a window. "Tick recommended" takes all the recommended ones.
+- The list shows how much processor time each program uses. While background cores are on, the app measures that, counting only the time you are at the PC. A compiler's work counts for the build tool or AI agent that started it.
+- Services, such as those of backup programs, can be put on the background cores when the app runs as administrator.
+### Fixed
+- A program that was just starting when the limit changed could keep the old one for up to ten seconds, or, when the app was closed, until it ended.
+
 ## 0.2.0.6 - 2026-12-19
 
 ### Added

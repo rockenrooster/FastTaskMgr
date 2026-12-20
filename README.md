@@ -59,8 +59,9 @@ A heavy build can make the whole desktop stutter, even at idle priority: what ru
 bandwidth and cache. On a processor made of two halves with a cache each, keeping the build on one of them leaves the
 other to everything you are doing.
 
-Turn it on in Settings and choose the programs, or right-click one on the Processes page and pick *Keep on background
-cores*. It is enough to choose the one that starts the others: a terminal, a coding agent or a build tool. Then:
+Turn it on in Settings and tick the programs. The list suggests AI agents, backup programs, build tools and whatever else
+is busy without a window, with the processor time each uses while you are at the PC. You can also right-click a program on
+the Processes page and pick *Keep on background cores*. It is enough to choose the one that starts the others. Then:
 
 - While you use the PC, these programs and everything they start run on the background half only.
 - When you lock the PC, the display turns off, or there has been no input for five minutes (adjustable), they get all
@@ -112,7 +113,8 @@ See [PARITY.md](PARITY.md) for the detailed comparison.
 ## Privacy
 
 FastTaskMgr reads its data from Windows itself. It goes online only to check GitHub for updates and when you choose
-"search online" for a process.
+"search online" for a process. While background cores are on, it keeps the processor time per program in `usage.json` next
+to its settings, to suggest programs; the file never leaves your PC.
 
 ## Coming from the .NET FastTaskMgr?
 

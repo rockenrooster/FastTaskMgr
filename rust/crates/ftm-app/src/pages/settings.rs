@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::w;
 
-use ftm_core::cores::cpu_ranges;
+use ftm_core::cores::{candidates, cpu_ranges};
 use ftm_core::settings::{BackgroundCores, PAGES, Program, UpdateSpeed};
 use ftm_core::{PRODUCT_NAME, format};
 use ftm_core::update::UpdateCheckResult;
@@ -121,6 +121,8 @@ pub struct SettingsPage {
     spinner_running: Cell<bool>,
     /// The list as edited; it is used once the settings are saved.
     programs: RefCell<Vec<Program>>,
+    /// Programs recommended for that list which are not on it.
+    recommended: RefCell<Vec<String>>,
     /// What the away list offers.
     minutes: RefCell<Vec<i32>>,
 }
@@ -137,6 +139,7 @@ impl SettingsPage {
             spinner_frame: Cell::new(0),
             spinner_running: Cell::new(false),
             programs: RefCell::new(Vec::new()),
+            recommended: RefCell::new(Vec::new()),
             minutes: RefCell::new(AWAY_MINUTES.to_vec()),
         });
         let hwnd = win::create(PANEL_CLASS, "", WS_CHILD | WS_CLIPCHILDREN | WS_VSCROLL, WS_EX_CONTROLPARENT, rect(0, 0, 0, 0), parent, page.clone());
@@ -227,14 +230,40 @@ impl SettingsPage {
 
     fn edit_programs(&self) {
         let programs = self.programs.borrow().clone();
-        if let Some(changed) = programs::show(app().main_hwnd(), programs) {
+        if let Some(changed) = programs::show(app().main_hwnd(), &programs) {
             if let Some(controls) = self.controls.get().filter(|_| !changed.is_empty() && self.programs.borrow().is_empty()) {
                 button::set_checked(controls.check(ID_CORES), true); // what else is the list for
             }
             *self.programs.borrow_mut() = changed;
             self.refresh_cores_texts();
             self.relayout();
+            self.look_for_programs();
         }
+    }
+
+    /// Finds out, on another thread, which running programs to recommend.
+    fn look_for_programs(&self) {
+        if app().cores.halves().is_none() {
+            return;
+        }
+        let (programs, usage, me) = (self.programs.borrow().clone(), app().cores.usage(), self.me.clone());
+        run_task(
+            move || candidates(&programs, Some(&usage)),
+            move |found| {
+                let Some(page) = me.upgrade() else {
+                    return;
+                };
+                let mut names: Vec<String> = Vec::new();
+                for candidate in found.into_iter().filter(|candidate| candidate.is_recommended() && !candidate.listed) {
+                    if !names.contains(&candidate.program.exe) {
+                        names.push(candidate.program.exe);
+                    }
+                }
+                *page.recommended.borrow_mut() = names;
+                page.refresh_cores_texts();
+                page.relayout();
+            },
+        );
     }
 
     /// Describes the background cores as they are, and the list as edited.
@@ -248,7 +277,15 @@ impl SettingsPage {
         };
         let cpus = cpu_ranges(halves.background);
         texts.cores = format!("CPUs {cpus}. What these programs start runs there too, so the rest of the PC stays smooth.");
-        texts.programs = if programs.is_empty() { "None chosen yet.".into() } else { programs.iter().map(|program| program.exe.as_str()).collect::<Vec<_>>().join(", ") };
+        texts.programs = if programs.is_empty() { "None chosen yet.".into() } else { programs.iter().map(|program| program.exe.as_str()).collect::<Vec<_>>().join(", ") + "." };
+        let recommended = self.recommended.borrow();
+        if !recommended.is_empty() {
+            const SHOWN: usize = 4;
+            let names = recommended.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+            let more = recommended.len().saturating_sub(SHOWN);
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            texts.programs += &format!(" {}: {names}{more}.", if programs.is_empty() { "Recommended" } else { "Also recommended" });
+        }
         let status = cores.status();
         let now = match status.state {
             State::Off => "Off.".to_string(),
@@ -836,6 +873,7 @@ impl Page for SettingsPage {
     fn activate(&self) {
         self.load_controls();
         self.refresh_cores_texts();
+        self.look_for_programs();
         self.texts.borrow_mut().save_status.clear();
         self.refresh_update_texts();
         let updates = &app().updates;

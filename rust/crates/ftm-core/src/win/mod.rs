@@ -3,6 +3,7 @@
 
 pub mod pdh;
 pub mod perflib;
+pub mod privilege;
 pub mod registry;
 pub mod shell;
 pub mod tasks;

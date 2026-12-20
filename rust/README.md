@@ -14,6 +14,7 @@ cargo run --release --example probe   # performance sources next to the PDH coun
 cargo run --release --example probe -- timing   # what each sample costs
 cargo run --release --example probe -- procs    # the process table as the sampler sees it
 cargo run --release --example probe -- cores    # the processor's halves, and which programs are limited
+cargo run --release --example probe -- suggest  # programs it would suggest for the background cores
 ```
 
 `rust/VERSION` is the four-part version stamped into the executable; `build.ps1` and `release.ps1` read and write it.

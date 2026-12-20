@@ -10,9 +10,14 @@
 mod engine;
 mod presence;
 mod rules;
+mod suggest;
 mod topology;
+mod tree;
+mod usage;
 
 pub use engine::{Engine, release_all};
 pub use presence::{Signals, foreground_fills_screen, idle_time, is_away, program_in_front, program_of};
 pub use rules::{Rules, is_refused, program_for};
+pub use suggest::Kind;
 pub use topology::{Halves, cpu_ranges};
+pub use usage::{Candidate, Usage, candidates};

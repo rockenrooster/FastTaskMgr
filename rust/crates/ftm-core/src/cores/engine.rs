@@ -1,23 +1,33 @@
 //! Limits programs by their affinity mask, and finds them again by it.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
 use super::rules::{Rules, is_refused};
 use super::topology::Halves;
+use super::tree::Tree;
+use super::usage::{Meter, Usage};
 use crate::proc::actions::{query_affinity_masks, swap_affinity};
 use crate::proc::image_path;
 use crate::proc::snapshot::{RawProcess, Snapshot};
 use crate::settings::Program;
 use crate::win::from_wide;
+use crate::win::privilege::ServiceAccess;
 
 /// Processes go on starting others while their masks are changed, so look again until nothing
 /// new turns up, but not forever.
 const ROUNDS: u32 = 8;
 
+/// Windows gives a new process its mask some time before it shows up in any list, on a busy PC a
+/// long time. So after a switch look again, until this many looks in a row have found nothing.
+const LOOKS: u32 = 2;
+/// Between two such looks when there is no next pass to wait for.
+const PAUSE: Duration = Duration::from_millis(40);
+
 /// A process, told apart from later owners of its PID by when it was created.
-type Id = (u32, i64);
+pub(super) type Id = (u32, i64);
 
 pub struct Engine {
     halves: Halves,
@@ -29,9 +39,10 @@ pub struct Engine {
     seen: HashSet<Id>,
     /// Programs that refused their last change, usually because they run as administrator.
     denied: HashSet<Id>,
-    /// A process that was just being created during a switch can miss it: look once more.
-    recheck: bool,
+    /// Looks still to come for processes that were just being created during the last switch.
+    looks: u32,
     session: u32,
+    meter: Meter,
 }
 
 impl Engine {
@@ -43,7 +54,16 @@ impl Engine {
         }
         let mut session = 0;
         unsafe { ProcessIdToSessionId(own_pid, &mut session) };
-        Engine { halves, rules: Rules::default(), current: halves.background, snapshot: Snapshot::new(), seen: HashSet::new(), denied: HashSet::new(), recheck: false, session }
+        Engine { halves, rules: Rules::default(), current: halves.background, snapshot: Snapshot::new(), seen: HashSet::new(), denied: HashSet::new(), looks: 0, session, meter: Meter::default() }
+    }
+
+    /// Processor time by program while somebody was at the PC. Set it to go on from earlier figures.
+    pub fn usage(&self) -> &Usage {
+        &self.meter.usage
+    }
+
+    pub fn set_usage(&mut self, usage: Usage) {
+        self.meter.usage = usage;
     }
 
     /// Takes a new list of programs; the next pass limits them. Which rule a program was limited
@@ -64,22 +84,38 @@ impl Engine {
     /// half. Also takes over what a copy of this app that crashed has left behind.
     pub fn set_away(&mut self, away: bool) -> usize {
         self.current = if away { self.halves.away } else { self.halves.background };
-        self.recheck = true;
+        self.looks = LOOKS;
         self.swap_all(self.current)
     }
 
     /// Gives all cores back to every limited program.
     pub fn release(&mut self) -> usize {
-        self.swap_all(self.halves.all)
+        let mut changed = self.swap_all(self.halves.all);
+        let mut looks = 0;
+        for _ in 0..ROUNDS {
+            std::thread::sleep(PAUSE);
+            let found = self.swap_all(self.halves.all);
+            changed += found;
+            looks = if found == 0 { looks + 1 } else { 0 };
+            if looks == LOOKS {
+                break;
+            }
+        }
+        changed
     }
 
     /// Limits the listed programs that started since the last pass. What they start later
-    /// inherits the mask from them.
-    pub fn pass(&mut self) {
-        if std::mem::take(&mut self.recheck) {
-            self.swap_all(self.current);
+    /// inherits the mask from them. Also adds up who uses the processor while somebody is `there`.
+    pub fn pass(&mut self, there: bool) {
+        if self.looks > 0 {
+            self.looks = if self.swap_all(self.current) > 0 { LOOKS } else { self.looks - 1 };
         }
-        if self.rules.is_empty() || !self.snapshot.read() {
+        if !self.snapshot.read() {
+            return;
+        }
+        self.meter.look(&Tree::read(&self.snapshot), &self.rules, there);
+        if self.rules.is_empty() {
+            self.snapshot.release();
             return;
         }
 
@@ -143,10 +179,11 @@ impl Engine {
         self.denied.len()
     }
 
-    /// Other sessions belong to other people. A process without threads has ended and is only
-    /// held open by somebody.
+    /// Session 0 holds the services, such as those of backup programs, which only administrators
+    /// can change. The others belong to other people. A process without threads has ended and is
+    /// only held open by somebody.
     fn may_change(&self, process: &RawProcess<'_>) -> bool {
-        process.session_id == self.session && process.thread_count > 0 && process.pid != std::process::id()
+        (process.session_id == self.session || process.session_id == 0) && process.pid > 4 && process.thread_count > 0 && process.pid != std::process::id()
     }
 
     fn is_marked(&self, pid: u32) -> bool {
@@ -258,6 +295,7 @@ impl Engine {
 /// Gives all cores back to everything that is limited. It needs no list, only the masks, so it
 /// also works for an app that is about to crash.
 pub fn release_all(halves: &Halves) -> usize {
+    let _services = ServiceAccess::for_this_thread();
     Engine::new(*halves).release()
 }
 
@@ -415,7 +453,7 @@ mod tests {
         let before = agent.wait_for("ping.exe");
 
         let mut engine = lab.engine();
-        engine.pass();
+        engine.pass(true);
         assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
         assert_eq!(read_mask(before), Some(lab.halves.background));
         agent.run("start \"\" /b waitfor /t 60 FastTaskMgrCoresTest >nul 2>nul");
@@ -438,7 +476,7 @@ mod tests {
         let lab = Lab::open("orphans");
         let mut agent = lab.agent();
         let mut engine = lab.engine();
-        engine.pass();
+        engine.pass(true);
         // Here: started by a shell that ended at once.
         agent.run(&format!("cmd /d /c start \"\" /b {LASTING} ^>nul"));
         let here = agent.wait_for("ping.exe");
@@ -460,7 +498,7 @@ mod tests {
         let lab = Lab::open("others");
         let mut agent = lab.agent();
         let mut engine = lab.engine();
-        engine.pass();
+        engine.pass(true);
         agent.run(&format!("start \"\" /b {LASTING} >nul"));
         agent.run("start \"\" /b waitfor /t 60 FastTaskMgrCoresTest >nul 2>nul");
         let (chosen, freed) = (agent.wait_for("ping.exe"), agent.wait_for("waitfor.exe"));
@@ -468,9 +506,9 @@ mod tests {
         set_affinity(chosen, 0, one_cpu).expect("set by hand");
         set_affinity(freed, 0, lab.halves.all).expect("a benchmark takes all cores");
         engine.set_away(true);
-        engine.pass();
+        engine.pass(true);
         engine.set_away(false);
-        engine.pass();
+        engine.pass(true);
         assert_eq!((read_mask(chosen), read_mask(freed)), (Some(one_cpu), Some(lab.halves.all)));
         assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
         engine.release();
@@ -483,11 +521,11 @@ mod tests {
         let explorer = lab.copy_cmd("explorer.exe");
         let mut agent = lab.agent();
         let mut engine = lab.engine();
-        engine.pass();
+        engine.pass(true);
         agent.run(&format!("start \"\" /b \"{explorer}\" /d /c {LASTING} ^>nul"));
         let (explorer, started_by_it) = (agent.wait_for("explorer.exe"), agent.wait_for("ping.exe"));
         assert_eq!(read_mask(explorer), Some(lab.halves.background));
-        engine.pass();
+        engine.pass(true);
         assert_eq!((read_mask(explorer), read_mask(started_by_it)), (Some(lab.halves.all), Some(lab.halves.all)));
         assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
     }
@@ -498,7 +536,7 @@ mod tests {
         let browser = lab.copy_cmd("browser.exe");
         let mut agent = lab.agent();
         let mut engine = lab.engine();
-        engine.pass();
+        engine.pass(true);
         // The program opened from the agent has a child, and an agent of its own.
         let inner = lab.folder.join("agent.exe");
         agent.run(&format!("start \"\" /b \"{browser}\" /d /c \"start \"\" /b {LASTING} & \"{}\" /d /c waitfor /t 60 FastTaskMgrCoresTest\" ^>nul 2^>nul", inner.display()));
@@ -510,7 +548,7 @@ mod tests {
         assert_eq!(read_mask(inner_child), Some(lab.halves.background), "a listed program below it stays limited");
         engine.set_away(true);
         engine.set_away(false);
-        engine.pass();
+        engine.pass(true);
         assert_eq!((read_mask(browser), read_mask(child)), (Some(lab.halves.all), Some(lab.halves.all)), "for good");
     }
 
@@ -521,13 +559,13 @@ mod tests {
         let (agent, other) = (lab.agent(), Agent::start(&other));
         let rule = |name: &str| program_for(&lab.folder.join(name).to_string_lossy()).expect("rule");
         let mut engine = lab.engine();
-        engine.pass();
+        engine.pass(true);
         assert_eq!((read_mask(agent.pid()), read_mask(other.pid())), (Some(lab.halves.background), Some(lab.halves.all)));
         engine.set_programs(&[rule("agent.exe"), rule("other.exe")]);
-        engine.pass();
+        engine.pass(true);
         assert_eq!((read_mask(agent.pid()), read_mask(other.pid())), (Some(lab.halves.background), Some(lab.halves.background)));
         engine.set_programs(&[rule("other.exe")]);
-        engine.pass();
+        engine.pass(true);
         assert_eq!((read_mask(agent.pid()), read_mask(other.pid())), (Some(lab.halves.all), Some(lab.halves.background)));
     }
 
@@ -536,7 +574,7 @@ mod tests {
         let lab = Lab::open("crash");
         let agent = lab.agent();
         let mut crashed = lab.engine();
-        crashed.pass();
+        crashed.pass(true);
         crashed.set_away(true);
         drop(crashed);
         assert_eq!(read_mask(agent.pid()), Some(lab.halves.away));
@@ -548,28 +586,108 @@ mod tests {
         assert_eq!(read_mask(agent.pid()), Some(lab.halves.all));
     }
 
+    /// Backup programs run as services of the system account. A scheduled task starts a program
+    /// the same way. Only an administrator can do this; without those rights there is nothing to
+    /// test.
+    #[test]
+    fn an_administrator_can_limit_what_runs_as_the_system() {
+        if !crate::win::shell::is_administrator() {
+            return;
+        }
+        let lab = Lab::open("system");
+        let service = lab.copy_cmd("kopia.exe");
+        let name = format!("FastTaskMgrRust system test {}", std::process::id());
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries></Settings>
+  <Actions Context="Author"><Exec><Command>{service}</Command><Arguments>/d /c ping -n 40 127.0.0.1</Arguments></Exec></Actions>
+</Task>"#
+        );
+        crate::win::tasks::register_as_system(&name, &xml).expect("task");
+        let started = Command::new("schtasks.exe").args(["/run", "/tn", &name]).creation_flags(NO_WINDOW).output().expect("schtasks");
+        assert!(started.status.success(), "{started:?}");
+
+        let find = |exe: &str, parent: Option<u32>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let mut snapshot = Snapshot::new();
+                assert!(snapshot.read());
+                let found = snapshot.processes().find(|process| from_wide(process.name).eq_ignore_ascii_case(exe) && parent.is_none_or(|parent| process.parent_pid == parent)).map(|process| (process.pid, process.session_id));
+                if let Some(found) = found.filter(|found| parent.is_some() || image_path(found.0).is_some_and(|path| path.eq_ignore_ascii_case(&service))) {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "{exe} should have started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let (pid, session) = find("kopia.exe", None);
+        let (child, _) = find("ping.exe", Some(pid));
+        assert_eq!(session, 0, "runs where the services are");
+
+        crate::win::privilege::turn_off_for_tests();
+        let without = swap_affinity(pid, 0, lab.halves.all, lab.halves.all);
+        assert!(without.is_err_and(|error| error.is_access_denied()), "being an administrator is not enough");
+        let rule = program_for(&service).expect("rule");
+        let offered = crate::cores::candidates(&[], None).into_iter().find(|candidate| candidate.program == rule);
+        assert!(offered.is_some_and(|candidate| candidate.is_recommended()), "offered in the list");
+
+        let _services = ServiceAccess::for_this_thread().expect("an administrator has it");
+        let mut engine = Engine::new(lab.halves);
+        engine.set_programs(&[rule]);
+        engine.pass(true);
+        let masks = || (read_mask(pid), read_mask(child));
+        assert_eq!(masks(), (Some(lab.halves.background), Some(lab.halves.background)));
+        engine.set_away(true);
+        assert_eq!(masks(), (Some(lab.halves.away), Some(lab.halves.away)));
+        engine.release();
+        assert_eq!(masks(), (Some(lab.halves.all), Some(lab.halves.all)));
+        assert_eq!(engine.denied(), 0);
+
+        crate::proc::actions::terminate(child, 0);
+        crate::proc::actions::terminate(pid, 0);
+        crate::win::tasks::delete(&name).expect("delete");
+    }
+
     #[test]
     fn nothing_is_left_behind_in_a_busy_tree() {
         let lab = Lab::open("busy");
         let mut agent = lab.agent();
         let mut engine = lab.engine();
-        engine.pass();
+        engine.pass(true);
         // Shells that start others without a pause, some leaving a child without a parent.
         for _ in 0..6 {
             agent.run("start \"\" /b cmd /d /c \"for /l %i in (1,1,400) do @cmd /d /c start \"\" /b cmd /d /c ping -n 2 127.0.0.1 ^>nul\"");
         }
-        let (mut away, mut checked) = (false, 0);
+        let (mut away, mut checked, mut late) = (false, 0, 0);
         let end = Instant::now() + Duration::from_secs(4);
         while Instant::now() < end {
             away = !away;
             engine.set_away(away);
             let old = if away { lab.halves.background } else { lab.halves.away };
-            for pid in agent.tree() {
-                let mask = read_mask(pid);
-                checked += mask.is_some() as u32;
-                assert_ne!(mask, Some(old), "{pid} missed a switch");
+            // The job knows everything in the tree, whoever started it. A process that was just
+            // being created can be late, and one that is ending refuses; the next passes settle it.
+            let mut missed = Vec::new();
+            for look in 0..LOOKS + 2 {
+                missed.clear();
+                for pid in agent.tree() {
+                    let mask = read_mask(pid);
+                    checked += mask.is_some() as u32;
+                    if mask == Some(old) {
+                        missed.push(pid);
+                    }
+                }
+                if missed.is_empty() {
+                    break;
+                }
+                late += (look == 0) as u32;
+                std::thread::sleep(PAUSE);
+                engine.pass(true);
             }
+            assert!(missed.is_empty(), "{missed:?} missed a switch");
         }
+        println!("{checked} looks at a process; after {late} switches some were late");
         assert!(checked > 500, "only {checked} processes checked");
         engine.release();
         let left: Vec<u32> = agent.tree().into_iter().filter(|pid| read_mask(*pid).is_some_and(|mask| lab.halves.is_marker(mask))).collect();

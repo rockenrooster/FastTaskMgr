@@ -19,6 +19,8 @@ const IID_TASK_SERVICE: GUID = GUID::from_u128(0x2faba4c7_4da9_4013_9697_20cc3fd
 const TASK_VALIDATE_ONLY: i32 = 1;
 const TASK_CREATE_OR_UPDATE: i32 = 6;
 const TASK_LOGON_INTERACTIVE_TOKEN: i32 = 3;
+#[cfg(test)]
+const TASK_LOGON_SERVICE_ACCOUNT: i32 = 5;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 /// A VARIANT holding nothing, the only kind passed here.
@@ -111,15 +113,21 @@ pub fn definition(name: &str) -> Result<String> {
 
 /// Creates the task, or replaces it. It runs in the session of the user the definition names.
 pub fn register(name: &str, xml: &str) -> Result<()> {
-    submit(name, xml, TASK_CREATE_OR_UPDATE)
+    submit(name, xml, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN)
+}
+
+/// For a task that runs as the system account.
+#[cfg(test)]
+pub(crate) fn register_as_system(name: &str, xml: &str) -> Result<()> {
+    submit(name, xml, TASK_CREATE_OR_UPDATE, TASK_LOGON_SERVICE_ACCOUNT)
 }
 
 /// Whether the Task Scheduler accepts this definition; creates nothing.
 pub fn validate(xml: &str) -> Result<()> {
-    submit("", xml, TASK_VALIDATE_ONLY)
+    submit("", xml, TASK_VALIDATE_ONLY, TASK_LOGON_INTERACTIVE_TOKEN)
 }
 
-fn submit(name: &str, xml: &str, flags: i32) -> Result<()> {
+fn submit(name: &str, xml: &str, flags: i32, logon: i32) -> Result<()> {
     let folder = root_folder()?;
     let mut task = ComPtr(null_mut());
     unsafe {
@@ -130,7 +138,7 @@ fn submit(name: &str, xml: &str, flags: i32) -> Result<()> {
             flags,
             EMPTY,
             EMPTY,
-            TASK_LOGON_INTERACTIVE_TOKEN,
+            logon,
             EMPTY,
             &mut task.0,
         ))

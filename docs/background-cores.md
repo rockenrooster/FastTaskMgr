@@ -1,7 +1,8 @@
 # Background cores
 
-Status: built as planned here, released in 0.2.0.6 (December 2026). The plan was written against 0.2.0.5. "Checked"
-means tested on the 5950X with throwaway processes; step 0 below has the measurements on real builds.
+Status: built as planned here, released in 0.2.0.6 (December 2026); suggestions and services came in 0.2.0.7. The plan was
+written against 0.2.0.5. "Checked" means tested on the 5950X with throwaway processes; step 0 below has the measurements
+on real builds.
 
 Keep builds and other heavy background work on one half of the CPU while you use the PC, so the screen stays smooth.
 Give that work every core again when you walk away.
@@ -93,6 +94,9 @@ belongs to the core with the lowest rank, here CPU 31.
    mask. When the app starts or stops limiting, both marker masks count as old.
 2. Repeat until a round finds none (at most 8 times), the way `end_process_tree` already catches processes started
    meanwhile. A process that is just ending refuses the change (error 5) and does not count as found.
+3. Look again a second later, and once more at the pass after that. Windows gives a new process its mask some time before
+   it lists the process. On the 5950X none was ever late, but on a busy 4-core PC one was. When the app closes or the
+   feature is turned off there is no later pass, so it looks again right away, 40 ms apart, until it finds none twice.
 
 **One pass**, every 10 seconds. Children need no chasing, so it only looks for programs that started since the last one:
 
@@ -114,7 +118,7 @@ names a program inside the console as their owner (checked), so a click on a bui
 **Never changed:**
 
 - a process whose mask is neither "all cores" nor one of the two marker masks: someone set that on purpose;
-- FastTaskMgr itself, critical processes, and other users' processes;
+- FastTaskMgr itself, critical processes, and processes in other users' sessions;
 - anything outside the limited trees. A switch only opens those for `PROCESS_QUERY_LIMITED_INFORMATION`, as the process
   list does today, so a game's anti-cheat sees nothing new.
 
@@ -130,8 +134,36 @@ because almost everything descends from them.
 }
 ```
 
+**Services**, such as those of Backblaze or Veeam, can be listed like any other program if the app runs as administrator.
+That alone is not enough to change a process of the system account. It takes the debug privilege, which is off until a
+program turns it on (checked). Only the engine's thread does so, not the whole app, because the privilege also allows
+reading any program's memory.
+
 **Administrator rights** are not needed for programs that run without them. Those that could not be changed are counted
 and shown.
+
+## Which programs
+
+The list in Settings is there to be ticked. The programs already chosen come first, then suggestions:
+
+1. **Recommended:** programs known for long work that nobody waits for: AI agents, backup and sync, build tools, and jobs
+   such as transcoding (`KNOWN` in `suggest.rs`). "Tick recommended" ticks all of them.
+2. **Others that are busy without a window**, from 5 ms of processor time per second: services, programs without any
+   window, and programs that hide theirs.
+
+Never suggested: Windows' own programs; runtimes like `java.exe` and `node.exe`, which run all sorts of things under one
+name; browsers; game launchers, because games would inherit the limit; input, sound, display and remote control tools;
+and anti-cheat software, which is ruled out by name and never opened. Nor is any program of which some copy shows a
+window, or that belongs to one that does. All of them can still be added by hand.
+
+**Work counts for the program that started it.** A compiler's time goes to the build tool that started it, or to the AI
+agent that started the build. Listing that one covers everything below it.
+
+**Measuring.** While the feature is on, every pass also adds up the processor time each program has used since the last
+one, but only while somebody is at the PC: what runs while nobody is there bothers nobody. The totals are kept in
+`usage.json` next to the settings. After 40 hours they count half, so they follow what is used now. Until half an hour is
+measured, the list goes by the average since each program started. Processes that start and end between two passes are
+missed, so the figure for a build is on the low side.
 
 **Priority.** An app that lives in the tray follows the rule for background apps: background mode and idle priority
 while the window is hidden, normal priority while it is open. The engine is fast enough that way: with idle-priority
@@ -144,8 +176,9 @@ now it takes 0.2 seconds the first time and 25 ms after that.
 
 ## What you see
 
-- **Settings**, section "Background cores": on/off, which CPUs, the list of programs, how long until you count as away,
-  and what is happening now. "Start with Windows" is under "Windows Integration".
+- **Settings**, section "Background cores": on/off, which CPUs, the programs and what else is recommended, how long until
+  you count as away, and what is happening now. "Start with Windows" is under "Windows Integration".
+- **"Choose programs..."**: the list to tick, with what each program is and the processor time it uses.
 - **Tray**: the tooltip says whether the limit is active. The menu shows "212 processes on background cores", counted when
   it opens, and "Pause for 1 hour" for when a build must run at full speed. The console host of a program counts too.
 - **Processes and Details** menus: "Keep on background cores" for the selected program. The rule it makes leaves out
@@ -155,11 +188,12 @@ now it takes 0.2 seconds the first time and 25 ms after that.
 
 | File | Part |
 | --- | --- |
-| `ftm-core/src/cores/` (new) | `topology.rs` (the two halves), `rules.rs`, `presence.rs` (here or away), `engine.rs` (switch and pass) |
+| `ftm-core/src/cores/` (new) | `topology.rs` (the two halves), `rules.rs`, `presence.rs` (here or away), `engine.rs` (switch and pass), `tree.rs` (who started whom, who has a window), `usage.rs` (measuring), `suggest.rs` (what to suggest) |
 | `ftm-core/src/proc/actions.rs` | Change a mask only if it still has the expected value, in one open. Keeps the PID and create time check |
 | `ftm-core/src/settings.rs` | The `BackgroundCores` block above |
 | `ftm-core/src/win/tasks.rs` (new) | Scheduled tasks, handed over in memory rather than through a file that could be swapped |
-| `ftm-core/examples/probe.rs` | `probe -- cores`: show the halves, what the rules match and what carries a marker mask, changing nothing |
+| `ftm-core/src/win/privilege.rs` (new) | The debug privilege, for one thread |
+| `ftm-core/examples/probe.rs` | `probe -- suggest`: the suggestions for this PC. `probe -- cores`: show the halves, what the rules match and what carries a marker mask, changing nothing |
 | `ftm-app/src/cores.rs` (new) | The engine's own thread. The process sampler cannot be used: it stops while the window is hidden |
 | `ftm-app/src/priority.rs` (new) | Background mode while the window is hidden, normal while it is open |
 | `ftm-app/src/window.rs` | Display, lock, focus and tray events; closing to the tray |
@@ -241,7 +275,7 @@ open when closed. So:
 | A build still starts 32 jobs on 16 threads | It works but uses more memory. Set `-j16` in that build |
 | WSL, virtual machines, and build daemons started elsewhere | Not covered: the work runs in a process outside the tree. A daemon can get a rule of its own |
 | You set exactly one of the marker masks by hand | It counts as marked and changes with the others |
-| Extra CPU use | Target: at most 1 ms per second more than 0.2.0.5 with the window hidden. Measured: 1.9 instead of 1.1 ms per second, and no difference while the feature is off |
+| Extra CPU use | Target: at most 1 ms per second more than 0.2.0.5 with the window hidden. Measured, with the measuring of programs: 1.5 instead of 0.9 ms per second, and no difference while the feature is off |
 
 For benchmark scripts (checked in PowerShell 5.1 and 7):
 
@@ -267,7 +301,8 @@ For benchmark scripts (checked in PowerShell 5.1 and 7):
 
 - Reserving the fastest cores, or pinning games: the first measured almost no gain, the second risks trouble with
   anti-cheat.
-- Changing Windows services, Defender, or process priorities.
+- Changing Windows' own services, Defender, or process priorities.
+- Limiting suggested programs without being asked. A wrong guess would slow down something you are waiting for.
 
 ## Decisions
 

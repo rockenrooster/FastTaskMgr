@@ -3,6 +3,7 @@
 //! hidden. The thread only exists while the feature is on.
 
 use std::cell::{OnceCell, RefCell};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -12,10 +13,11 @@ use windows_sys::Win32::Foundation::{HWND, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, PostMessageW};
 
-use ftm_core::cores::{Engine, Halves, Rules, Signals, cpu_ranges, foreground_fills_screen, idle_time, is_away, is_refused, program_for, program_in_front, release_all};
-use ftm_core::settings::BackgroundCores;
+use ftm_core::cores::{Engine, Halves, Rules, Signals, Usage, cpu_ranges, foreground_fills_screen, idle_time, is_away, is_refused, program_for, program_in_front, release_all};
+use ftm_core::settings::{BackgroundCores, data_dir};
+use ftm_core::win::privilege::ServiceAccess;
 use ftm_core::win::{Handle, to_wide};
-use ftm_core::{PRODUCT_ID, PRODUCT_NAME};
+use ftm_core::{PRODUCT_ID, PRODUCT_NAME, errlog};
 
 use crate::app::{WM_APP_CORES, app};
 use crate::ui::menu::Menu;
@@ -23,9 +25,13 @@ use crate::ui::win::message_box;
 
 /// Children inherit the limit, so this only has to find programs that were just started.
 const PASS: Duration = Duration::from_secs(10);
+/// The first pass after a switch, which also looks for processes that missed it.
+const SOON: Duration = Duration::from_secs(1);
 /// How soon the end of an absence without input is noticed.
 const BACK: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_secs(3600);
+/// How much of the measured usage a crash can lose.
+const SAVE_USAGE: Duration = Duration::from_secs(1800);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum State {
@@ -55,6 +61,7 @@ enum Command {
     InFront(u32),
     Pause(bool),
     Count(Sender<usize>),
+    Usage(Sender<Usage>),
 }
 
 struct Worker {
@@ -143,6 +150,18 @@ impl Cores {
         self.send(Command::Count(reply));
         answer.recv_timeout(Duration::from_millis(500)).ok()
     }
+
+    /// The processor time programs have used while somebody was at the PC. While the feature is
+    /// off, it is what was measured before.
+    pub fn usage(&self) -> Usage {
+        let (reply, answer) = channel();
+        self.send(Command::Usage(reply));
+        answer.recv_timeout(Duration::from_millis(500)).unwrap_or_else(|_| Usage::load(&usage_file()))
+    }
+}
+
+fn usage_file() -> PathBuf {
+    data_dir().join("usage.json")
 }
 
 /// For the panic hook: gives all cores back before the app is gone. Works from any thread.
@@ -194,9 +213,11 @@ struct Limiter {
     new_settings: bool,
     signals: Signals,
     paused_until: Option<Instant>,
+    somebody_there: bool,
     /// What the limited programs have now; `None` until this copy has taken over.
     away: Option<bool>,
     next_pass: Instant,
+    next_save: Instant,
 }
 
 impl Limiter {
@@ -210,12 +231,16 @@ impl Limiter {
             new_settings: false,
             signals: Signals::default(),
             paused_until: None,
+            somebody_there: true,
             away: None,
             next_pass: Instant::now(),
+            next_save: Instant::now() + SAVE_USAGE,
         }
     }
 
     fn run(mut self, commands: &Receiver<Command>) {
+        // Backup programs and the like run as services.
+        let _services = ServiceAccess::for_this_thread();
         let mut slot = Slot::new();
         loop {
             let mut wait = self.next_pass.saturating_duration_since(Instant::now());
@@ -231,7 +256,7 @@ impl Limiter {
             let state = if slot.take() { self.update() } else { State::Elsewhere };
             if Instant::now() >= self.next_pass {
                 if state != State::Elsewhere {
-                    self.engine.pass();
+                    self.engine.pass(self.somebody_there);
                     // Already in front when it was limited: no window comes to the front then.
                     if let Some(pid) = program_in_front() {
                         self.engine.in_front(pid);
@@ -239,14 +264,25 @@ impl Limiter {
                 }
                 self.next_pass = Instant::now() + PASS;
             }
+            if state != State::Elsewhere && Instant::now() >= self.next_save {
+                self.save_usage();
+            }
             self.report(Status { state, denied: self.engine.denied() });
         }
 
         if self.away.is_some() {
+            self.save_usage();
             self.engine.release();
             *LIMITING.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
         self.report(Status::default());
+    }
+
+    fn save_usage(&mut self) {
+        self.next_save = Instant::now() + SAVE_USAGE;
+        if let Err(error) = self.engine.usage().save(&usage_file()) {
+            errlog::write("Usage save", &error.to_string());
+        }
     }
 
     fn handle(&mut self, command: Command) {
@@ -265,6 +301,9 @@ impl Limiter {
             Command::Count(reply) => {
                 let _ = reply.send(self.engine.count());
             }
+            Command::Usage(reply) => {
+                let _ = reply.send(self.engine.usage().clone());
+            }
         }
     }
 
@@ -279,10 +318,15 @@ impl Limiter {
         self.signals.full_screen = self.signals.idle >= after && foreground_fills_screen();
         let away = is_away(&self.signals, after);
         let all_cores = paused || away;
+        self.somebody_there = !away;
+        if self.away.is_none() {
+            self.engine.set_usage(Usage::load(&usage_file()));
+        }
         if self.away != Some(all_cores) {
             *LIMITING.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.halves);
             self.engine.set_away(all_cores);
             self.away = Some(all_cores);
+            self.next_pass = self.next_pass.min(Instant::now() + SOON);
         }
         if paused {
             State::Paused
