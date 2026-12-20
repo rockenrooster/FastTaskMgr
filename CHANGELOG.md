@@ -4,7 +4,10 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
-- Add upcoming user-visible changes here before tagging a release.
+### Fixed
+- Settings: scrolling up, or resizing the window while scrolled down, left smeared check boxes and buttons behind. The page now moves as one picture, which also makes scrolling smoother.
+- Settings: with the pointer over a drop-down list, the mouse wheel changed its value instead of scrolling the page, which was easy to miss. If you have scrolled through Settings and saved since, check the values in the lists.
+- Background cores: after choosing programs, Settings went on saying "no programs are chosen", even once they were saved. It now says that the list is not saved yet, and that the programs are in use as soon as it is.
 
 ## 0.2.0.7 - 2026-12-19
 

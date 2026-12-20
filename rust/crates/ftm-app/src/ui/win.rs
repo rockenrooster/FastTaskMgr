@@ -10,13 +10,14 @@ use std::ptr::{null, null_mut};
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{HFONT, InvalidateRect, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{HFONT, InvalidateRect, RDW_ALLCHILDREN, RDW_UPDATENOW, RedrawWindow, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HICON, IDC_ARROW, IsWindowVisible, LoadCursorW, MessageBoxW, RegisterClassExW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW,
+    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetParent, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HICON, IDC_ARROW, IsWindowVisible, LoadCursorW, MessageBoxW, RegisterClassExW, SW_ERASE, SW_HIDE, SW_INVALIDATE,
+    SW_SCROLLCHILDREN, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, ScrollWindowEx, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSEXW,
 };
 use windows_sys::core::PCWSTR;
 
@@ -132,8 +133,25 @@ pub fn intersects(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
+/// Moves and sizes a child window. One that changes place is painted anew: left to itself,
+/// Windows copies what is on screen at its old place, and when a column of controls moves, that
+/// can already be the neighbour that was moved there before it. Nothing would repaint it.
 pub fn move_window(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
-    unsafe { SetWindowPos(hwnd, null_mut(), x, y, width.max(0), height.max(0), SWP_NOZORDER | SWP_NOACTIVATE) };
+    let mut bounds = rect(0, 0, 0, 0);
+    unsafe { GetWindowRect(hwnd, &mut bounds) };
+    let mut place = POINT { x: bounds.left, y: bounds.top };
+    unsafe { ScreenToClient(GetParent(hwnd), &mut place) };
+    let picture = if (place.x, place.y) == (x, y) { 0 } else { SWP_NOCOPYBITS };
+    unsafe { SetWindowPos(hwnd, null_mut(), x, y, width.max(0), height.max(0), SWP_NOZORDER | SWP_NOACTIVATE | picture) };
+}
+
+/// Scrolls all of a window down by `dy` pixels (up if negative): what is on it and its child
+/// windows move as one picture, and only what comes into view is painted, right away.
+pub fn scroll_contents(hwnd: HWND, dy: i32) {
+    unsafe {
+        ScrollWindowEx(hwnd, 0, dy, null(), null(), null_mut(), null_mut(), SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+        RedrawWindow(hwnd, null(), null_mut(), RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
 }
 
 pub fn show(hwnd: HWND, visible: bool) {

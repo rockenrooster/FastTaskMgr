@@ -39,5 +39,10 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+# The painting test drives the app on a desktop of its own, in a job that ends it with the test.
+[dev-dependencies.windows-sys]
+workspace = true
+features = ["Win32_System_JobObjects", "Win32_System_StationsAndDesktops"]
+
 [build-dependencies]
 embed-resource = "3"

@@ -8,11 +8,12 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{DT_CALCRECT, DT_EDITCONTROL, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DrawTextW, GetDC, ReleaseDC, SelectObject};
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, GetScrollInfo, GetWindowRect, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE,
-    SetTimer, WHEEL_DELTA, WM_COMMAND, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, GetParent, GetScrollInfo, GetWindowRect, KillTimer, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE,
+    SIF_POS, SIF_RANGE, SetTimer, WHEEL_DELTA, WM_COMMAND, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_sys::w;
 
@@ -149,6 +150,7 @@ impl SettingsPage {
         let combo = |id: i32, items: &[&str]| {
             let combo = create_control(w!("COMBOBOX"), "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 0, hwnd, id);
             set_font(combo, font);
+            unsafe { SetWindowSubclass(combo, Some(combo_proc), 1, 0) };
             for item in items {
                 send(combo, CB_ADDSTRING, 0, to_wide(item).as_ptr() as isize);
             }
@@ -287,9 +289,11 @@ impl SettingsPage {
             texts.programs += &format!(" {}: {names}{more}.", if programs.is_empty() { "Recommended" } else { "Also recommended" });
         }
         let status = cores.status();
+        let none_saved = app().settings.borrow().background_cores.programs.is_empty();
         let now = match status.state {
             State::Off => "Off.".to_string(),
-            State::Limited if app().settings.borrow().background_cores.programs.is_empty() => "On, but no programs are chosen.".into(),
+            State::Limited if none_saved && programs.is_empty() => "On, but no programs are chosen.".into(),
+            State::Limited if none_saved => "On, but this list is not saved yet: press Save below.".into(),
             State::Limited => format!("On: the programs run on CPUs {cpus}."),
             State::Away => "The programs have all cores, because nobody is using the PC.".into(),
             State::Paused => "Paused: the programs have all cores for now.".into(),
@@ -694,10 +698,12 @@ impl SettingsPage {
     fn scroll_by(&self, delta: i32) {
         let (_, client_height) = client_size(self.hwnd.get());
         let maximum = (self.layout.borrow().content_height - client_height).max(0);
-        let next = (self.scroll.get() + delta).clamp(0, maximum);
-        if next != self.scroll.get() {
+        let before = self.scroll.get();
+        let next = (before + delta).clamp(0, maximum);
+        if next != before {
             self.scroll.set(next);
-            self.relayout();
+            win::scroll_contents(self.hwnd.get(), before - next);
+            self.update_scroll(client_height);
         }
     }
 
@@ -749,6 +755,21 @@ impl SettingsPage {
                 }
             }
         });
+    }
+}
+
+/// The wheel scrolls the page, whatever the pointer is over. A closed drop-down list would
+/// change its value instead, and nobody notices that while scrolling past it.
+unsafe extern "system" fn combo_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEWHEEL if send(hwnd, CB_GETDROPPEDSTATE, 0, 0) == 0 => return send(GetParent(hwnd), msg, wparam, lparam),
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(combo_proc), 1);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 }
 
@@ -890,7 +911,8 @@ impl Page for SettingsPage {
     fn changed(&self, change: Change) {
         match change {
             Change::Updates => self.refresh_update_texts(),
-            Change::Cores => {
+            // The list in use is the one that was just saved.
+            Change::Cores | Change::Settings => {
                 self.refresh_cores_texts();
                 self.relayout();
             }
