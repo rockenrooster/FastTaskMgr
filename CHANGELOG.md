@@ -6,6 +6,8 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+## 0.2.0.9 - 2026-12-21
+
 ### Added
 - Processes and Details have a GPU column: how busy each program keeps the part of the graphics card it uses most, as in Task Manager.
 - Efficiency mode, in the right-click menu of a process: idle priority, with the processor told to save power. The Status column shows which programs are in it, such as a browser's background tabs (Windows 11 22H2 and later).
