@@ -14,12 +14,12 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{GetDC, GetStockObject, HDC, InvalidateRect, ReleaseDC, SelectObject, SetTextColor, UpdateWindow, ValidateRect, WHITE_BRUSH};
 use windows_sys::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT, HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMW,
-    HDM_SETITEMW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVHITTESTINFO, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED,
+    HDM_SETITEMW, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVFI_PARTIAL, LVFI_STRING, LVHITTESTINFO, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED,
     LVITEMW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
     LVM_INSERTCOLUMNW, LVM_SCROLL, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETSELECTIONMARK, LVM_SETTEXTBKCOLOR,
     LVM_SETTEXTCOLOR, LVM_SUBITEMHITTEST, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_KEYDOWN, LVN_ODFINDITEMW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
     LVS_EX_FULLROWSELECT, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, NMLISTVIEW,
-    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, WM_MOUSELEAVE,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVFINDITEMW, NMLVKEYDOWN, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DELETE};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -33,7 +33,7 @@ use super::gdi::{fill, fit_count, text_cell, wide_width};
 use super::theme::{ControlStyle, style_control};
 use super::win::{client_size, create_control, send, set_font, x_of, y_of};
 use crate::app::app;
-use ftm_core::win::to_wide;
+use ftm_core::win::{fold_case, from_wide_ptr, to_wide};
 
 /// Sent by the list's own window procedure to itself.
 const WM_RESTORE_SCROLL: u32 = WM_APP + 100;
@@ -337,9 +337,8 @@ impl Table {
         }
         self.read_widths();
         let hdc = unsafe { GetDC(self.hwnd) };
-        for (row, same) in changes {
-            self.draw_row(hdc, row, source, same);
-        }
+        // The grid lines between the cells are there already, and stay as they are.
+        crate::dev::time("table_cells", || changes.into_iter().for_each(|(row, same)| self.draw_row(hdc, row, source, same, false)));
         unsafe { ReleaseDC(self.hwnd, hdc) };
     }
 
@@ -429,8 +428,14 @@ impl Table {
                 let key = unsafe { &*(lparam as *const NMLVKEYDOWN) }.wVKey;
                 if key == VK_DELETE && self.first_selected().is_some() { TableNotify::DeletePressed } else { TableNotify::Result(0) }
             }
-            // Type-to-find is not offered; say "not found" rather than let the control guess.
-            LVN_ODFINDITEMW => TableNotify::Result(-1),
+            // Typing goes to the next row whose first column starts with what was typed. The control
+            // puts the letters together, and moves the selection.
+            LVN_ODFINDITEMW => {
+                // SAFETY: as above for NMLVFINDITEMW, whose text is NUL-terminated.
+                let find = unsafe { &*(lparam as *const NMLVFINDITEMW) };
+                let typed = if find.lvfi.flags & (LVFI_STRING | LVFI_PARTIAL) != 0 { unsafe { from_wide_ptr(find.lvfi.psz) } } else { String::new() };
+                TableNotify::Result(find_row(source, find.iStart.max(0) as usize, &typed).map_or(-1, |row| row as LRESULT))
+            }
             _ => TableNotify::NotMine,
         }
     }
@@ -442,15 +447,15 @@ impl Table {
                 CDRF_NOTIFYITEMDRAW as LRESULT
             }
             CDDS_ITEMPREPAINT => {
-                crate::dev::time("table_row", || self.draw_row(draw.hdc, draw.dwItemSpec, source, 0));
+                crate::dev::time("table_row", || self.draw_row(draw.hdc, draw.dwItemSpec, source, 0, true));
                 CDRF_SKIPDEFAULT as LRESULT
             }
             _ => CDRF_DODEFAULT as LRESULT,
         }
     }
 
-    /// Draws a row, except for the cells with a bit in `skip`.
-    fn draw_row(&self, hdc: HDC, row: usize, source: &dyn TableSource, skip: u64) {
+    /// Draws a row, except for the cells with a bit in `skip`, and with its grid lines if `lines`.
+    fn draw_row(&self, hdc: HDC, row: usize, source: &dyn TableSource, skip: u64, lines: bool) {
         let Some(bounds) = self.row_rect(row) else {
             return;
         };
@@ -503,11 +508,15 @@ impl Table {
                     wide.extend_from_slice(&ELLIPSIS);
                 }
                 text_cell(hdc, &cell, left + text_inset, text_top, &wide, back);
-                fill(hdc, &RECT { left: left + width - 1, top: bounds.top, right: left + width, bottom: bounds.bottom - 1 }, theme.grid);
+                if lines {
+                    fill(hdc, &RECT { left: left + width - 1, top: bounds.top, right: left + width, bottom: bounds.bottom - 1 }, theme.grid);
+                }
             }
             left += width;
         }
-        fill(hdc, &RECT { left: bounds.left, top: bounds.bottom - 1, right: left.max(bounds.right), bottom: bounds.bottom }, theme.grid);
+        if lines {
+            fill(hdc, &RECT { left: bounds.left, top: bounds.bottom - 1, right: left.max(bounds.right), bottom: bounds.bottom }, theme.grid);
+        }
 
         unsafe {
             SetTextColor(hdc, previous_color);
@@ -552,6 +561,17 @@ impl Table {
             self.invalidate_row(row);
         }
     }
+}
+
+/// The first row from `start` on, and then from the top, whose first cell starts with `typed`.
+fn find_row(source: &dyn TableSource, start: usize, typed: &str) -> Option<usize> {
+    let (typed, count) = (fold_case(typed), source.row_count());
+    let mut text = String::new();
+    (0..count).filter(|_| !typed.is_empty()).map(|offset| (start + offset) % count).find(|row| {
+        text.clear();
+        source.cell(*row, 0, &mut text);
+        fold_case(&text).starts_with(&typed)
+    })
 }
 
 // Messages of the list view itself: hover tracking, the user's scroll intent, and the
@@ -629,4 +649,37 @@ pub fn key_of(text: &str) -> u64 {
         hash = (hash ^ byte.to_ascii_lowercase() as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Names(&'static [&'static str]);
+
+    impl TableSource for Names {
+        fn row_count(&self) -> usize {
+            self.0.len()
+        }
+
+        fn cell(&self, row: usize, column: usize, out: &mut String) {
+            out.push_str(if column == 0 { self.0[row] } else { "claude" });
+        }
+
+        fn key(&self, row: usize) -> u64 {
+            row as u64
+        }
+    }
+
+    #[test]
+    fn typing_finds_the_next_name_and_starts_over_at_the_top() {
+        let names = Names(&["svchost", "Claude", "cmd", "Explorer", "claude", "\u{e9}lan"]);
+        assert_eq!(find_row(&names, 0, "c"), Some(1));
+        assert_eq!(find_row(&names, 2, "C"), Some(2));
+        assert_eq!(find_row(&names, 2, "cl"), Some(4));
+        assert_eq!(find_row(&names, 5, "cl"), Some(1), "from the top");
+        assert_eq!(find_row(&names, 6, "s"), Some(0), "past the end");
+        assert_eq!(find_row(&names, 0, "\u{c9}"), Some(5));
+        assert_eq!((find_row(&names, 0, "x"), find_row(&names, 0, ""), find_row(&Names(&[]), 0, "c")), (None, None, None));
+    }
 }

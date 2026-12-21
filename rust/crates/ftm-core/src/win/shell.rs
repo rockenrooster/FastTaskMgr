@@ -6,15 +6,17 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HANDLE, S_OK};
+use windows_sys::Win32::Foundation::{ERROR_PROC_NOT_FOUND, HANDLE, HWND, S_OK};
 use windows_sys::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid};
 use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_CommonStartup, FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_Startup, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
     SHGetKnownFolderPath, ShellExecuteExW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows_sys::core::{GUID, HRESULT};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows_sys::Win32::UI::WindowsAndMessaging::{HICON, SW_SHOWNORMAL};
+use windows_sys::core::{GUID, HRESULT, PCWSTR};
+use windows_sys::w;
 
 use super::{from_wide_nul, from_wide_ptr, to_wide};
 use crate::{Error, Result};
@@ -184,6 +186,28 @@ pub fn escape_data_string(text: &str) -> String {
 
 pub fn search_online(query: &str) -> Result<()> {
     shell_execute(&format!("https://www.bing.com/search?q={}", escape_data_string(query)), None, None)
+}
+
+/// Windows' own Run dialog, as Win+R opens it. Programs get this app's rights, and the dialog says
+/// so when those are an administrator's.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // a handle, which is never dereferenced
+pub fn show_run_dialog(owner: HWND, title: &str) -> Result<()> {
+    type RunFileDlg = unsafe extern "system" fn(HWND, HICON, PCWSTR, PCWSTR, PCWSTR, u32);
+    const RUN_FILE_DLG: usize = 61; // the shell exports it by number only
+
+    ensure_com();
+    let folder = to_wide(&std::env::var("USERPROFILE").unwrap_or_default());
+    unsafe {
+        let shell = LoadLibraryExW(w!("shell32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let Some(show) = (!shell.is_null()).then(|| GetProcAddress(shell, RUN_FILE_DLG as *const u8)).flatten() else {
+            return Err(Error::win32(ERROR_PROC_NOT_FOUND));
+        };
+        // SAFETY: not documented, but this is the signature of the function behind the number.
+        let show = std::mem::transmute::<unsafe extern "system" fn() -> isize, RunFileDlg>(show);
+        // Without a text of its own it explains itself in the user's language.
+        show(owner, null_mut(), folder.as_ptr(), to_wide(title).as_ptr(), null(), 0);
+    }
+    Ok(())
 }
 
 /// Opens Explorer with the file selected.

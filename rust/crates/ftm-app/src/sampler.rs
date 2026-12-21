@@ -32,7 +32,8 @@ pub struct SampleRequest {
     pub resolve_after: Option<bool>,
     /// A buffer to fill, handed back from an earlier result.
     pub rows: Vec<ProcRow>,
-    pub invalidate_affinity: Vec<u32>,
+    /// Processes this app has just changed.
+    pub invalidate: Vec<u32>,
 }
 
 pub struct SampleResult {
@@ -152,8 +153,8 @@ fn run(requests: &Receiver<SampleRequest>, results: &Sender<SampleResult>, targe
         // No rows, rather than none listed, when the snapshot fails: the page keeps its last ones.
         let rows = request.procs.and_then(|options| {
             let processes = processes.get_or_insert_with(ProcessSampler::with_unread_facts);
-            for pid in request.invalidate_affinity.drain(..) {
-                processes.invalidate_affinity(pid);
+            for pid in request.invalidate.drain(..) {
+                processes.invalidate(pid);
             }
             let mut rows = std::mem::take(&mut request.rows);
             processes.sample(options, &mut rows).then_some(rows)

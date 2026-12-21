@@ -23,9 +23,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESC
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, PBT_POWERSETTINGCHANGE, WINEVENT_OUTOFCONTEXT, WM_POWERBROADCAST, CW_USEDEFAULT, DestroyWindow, ENDSESSION_CLOSEAPP, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GetForegroundWindow, GetWindowRect,
     HICON, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, KillTimer, MINMAXINFO, MSG, PostQuitMessage, RegisterWindowMessageW,
-    SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_SYSKEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_SYSKEYDOWN, WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
     EVENT_SYSTEM_FOREGROUND, SC_CLOSE, WINEVENT_SKIPOWNPROCESS, WM_SYSCOMMAND, WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     UIS_SET, UISF_HIDEACCEL, UISF_HIDEFOCUS, WM_CHANGEUISTATE, WM_SYSCOLORCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
@@ -33,14 +33,14 @@ use windows_sys::core::GUID;
 use windows_sys::w;
 
 use ftm_core::cores::program_of;
-use ftm_core::perf::Detail;
+use ftm_core::perf::{Detail, PerfSample};
 use ftm_core::proc::{ProcRow, SampleOptions};
-use ftm_core::settings::UNSET_POSITION;
-use ftm_core::update::Version;
+use ftm_core::settings::{UNSET_POSITION, UpdateSpeed};
+use ftm_core::update::{Version, is_check_due, unix_time};
 use ftm_core::win::{from_wide_ptr, to_wide};
 
 use crate::app::{WM_APP_CORES, WM_APP_SAMPLED, WM_APP_SENSORS, WM_APP_TASK, WM_APP_TRAY, WM_APP_UPDATES, app, drain_tasks};
-use crate::cores::{self, State};
+use crate::cores::{self, State, menu_status};
 use crate::instance;
 use crate::pages::{Change, Needs, Page, PageKind, control_colors};
 use crate::sampler::{SampleRequest, SampleResult};
@@ -73,6 +73,11 @@ const STALL: Duration = Duration::from_secs(3);
 /// quarter of a second between measurements).
 const SETTLE_MS: u32 = 300;
 const DISKS_PENDING_MS: u32 = 1000;
+/// How often to see whether the daily look for updates is due. The app can run for weeks, and there
+/// is often no network yet when it starts with Windows.
+const UPDATE_CHECK_MS: u32 = 3600 * 1000;
+/// The oldest that figures in the notification area icon's tooltip may be.
+const TIP_AGE: Duration = Duration::from_secs(1);
 
 /// Sizes at 100%.
 const NAV_WIDTH: i32 = 180;
@@ -111,13 +116,15 @@ pub struct MainWindow {
     opening: Cell<bool>,
     rows_time: Cell<Option<Instant>>,
     spare_rows: RefCell<Vec<ProcRow>>,
-    affinity_pending: RefCell<Vec<u32>>,
+    /// Processes this app has changed since the last request.
+    changed_processes: RefCell<Vec<u32>>,
     last_focus: Cell<HWND>,
     /// A key went to the window; focus cues may show from then on.
     keyboard_used: Cell<bool>,
     small_icon: HICON,
     taskbar_created: u32,
     tray_shown: Cell<bool>,
+    tip_updated: Cell<Option<Instant>>,
     /// Started with Windows, and the window has not been asked for yet.
     waits_in_tray: Cell<bool>,
     /// Running at background priority, because the window is hidden.
@@ -151,12 +158,13 @@ impl MainWindow {
             opening: Cell::new(false),
             rows_time: Cell::new(None),
             spare_rows: RefCell::new(Vec::new()),
-            affinity_pending: RefCell::new(Vec::new()),
+            changed_processes: RefCell::new(Vec::new()),
             last_focus: Cell::new(std::ptr::null_mut()),
             keyboard_used: Cell::new(false),
             small_icon,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             tray_shown: Cell::new(false),
+            tip_updated: Cell::new(None),
             waits_in_tray: Cell::new(false),
             background: Cell::new(false),
             front_hook: Cell::new(std::ptr::null_mut()),
@@ -327,8 +335,10 @@ impl MainWindow {
         }
     }
 
-    pub fn invalidate_affinity(&self, pid: u32) {
-        self.affinity_pending.borrow_mut().push(pid);
+    /// Samples now, and reads again what is otherwise only looked at every few seconds about these
+    /// processes, because this app has just changed it.
+    pub fn refresh_processes(&self, pids: impl IntoIterator<Item = u32>) {
+        self.changed_processes.borrow_mut().extend(pids);
         self.request_refresh();
     }
 
@@ -385,7 +395,7 @@ impl MainWindow {
             sessions: needs.sessions,
             resolve_after,
             rows: std::mem::take(&mut *self.spare_rows.borrow_mut()),
-            invalidate_affinity: std::mem::take(&mut *self.affinity_pending.borrow_mut()),
+            invalidate: std::mem::take(&mut *self.changed_processes.borrow_mut()),
         };
         if resolve_after == Some(true) {
             self.details_requested.set(true);
@@ -520,7 +530,8 @@ impl MainWindow {
             *app.sessions.borrow_mut() = Rc::new(sessions);
         }
         let mut old_rows = None;
-        if let Some(rows) = result.rows {
+        if let Some(mut rows) = result.rows {
+            add_gpu_use(&mut rows, app.perf.borrow().as_deref());
             if !self.rows_fresh() {
                 // The first rows ever have no rates, and the first after a break (another page, a
                 // hidden window) have averages over all of it: measure again shortly.
@@ -601,9 +612,12 @@ impl MainWindow {
 
     /// Shows the icon, or brings its tooltip up to date. False when there is no notification area.
     fn show_tray(&self) -> bool {
-        let title = instance::window_title();
-        let tip = cores::tooltip(app().cores.status().state).map_or_else(|| title.clone(), |state| format!("{title}\n{state}"));
-        tray::show(self.hwnd(), self.small_icon, &tip)
+        let app = app();
+        // While updates are paused, the figures would be from whenever that was.
+        let live = app.settings.borrow().update_speed != UpdateSpeed::Paused;
+        let figures = app.perf.borrow().as_ref().filter(|_| live).map(|perf| (perf.cpu_percent, perf.memory_percent()));
+        self.tip_updated.set(Some(Instant::now()));
+        tray::show(self.hwnd(), self.small_icon, &tray::tip(&instance::window_title(), figures, cores::tooltip(app.cores.status().state)))
     }
 
     /// Follows what the background cores depend on: whether the session is locked, and whose
@@ -791,6 +805,11 @@ impl MainWindow {
         true
     }
 
+    /// Gets out of the way of the window that has just got the focus, without taking it back.
+    pub fn minimize(&self) {
+        unsafe { ShowWindow(self.hwnd(), SW_SHOWMINNOACTIVE) };
+    }
+
     fn run_in_background(&self, background: bool) {
         if self.background.replace(background) != background {
             priority::set_background(background);
@@ -805,6 +824,7 @@ impl MainWindow {
             self.open(start_page());
             self.apply_settings_to_window(); // the icon may not be wanted from now on
         }
+        self.bring_on_screen();
         unsafe {
             ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
@@ -813,6 +833,18 @@ impl MainWindow {
             SetForegroundWindow(hwnd);
         }
         self.update_suspended();
+    }
+
+    /// The monitor it was on can have gone while it was hidden, for weeks perhaps.
+    fn bring_on_screen(&self) {
+        let (hwnd, bounds) = (self.hwnd(), self.normal_bounds.get());
+        if unsafe { IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 } || bounds.right <= bounds.left || title_bar_on_screen(&bounds) {
+            return;
+        }
+        let work = monitor_work_area(hwnd); // of the nearest monitor there is
+        let (width, height) = ((bounds.right - bounds.left).min(work.right - work.left), (bounds.bottom - bounds.top).min(work.bottom - work.top));
+        let (left, top) = (work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2);
+        unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE) };
     }
 
     fn save_window_state(&self) {
@@ -841,13 +873,9 @@ impl MainWindow {
         let background_cores = &app().cores;
         let state = background_cores.status().state;
         if matches!(state, State::Limited | State::Away | State::Paused) {
-            let count = cores::processes(background_cores.count().unwrap_or(0));
-            let text = match state {
-                State::Limited => format!("{count} on background cores"),
-                State::Paused => format!("Paused: {count} with all cores"),
-                _ => format!("You're away: {count} with all cores"),
-            };
-            menu.item(MENU_STATUS, &text, false);
+            if let Some(text) = menu_status(state, background_cores.count()) {
+                menu.item(MENU_STATUS, &text, false);
+            }
             menu.item(MENU_PAUSE, if state == State::Paused { "Limit them again" } else { "Pause for 1 hour" }, true);
             menu.separator();
         }
@@ -914,10 +942,10 @@ impl MainWindow {
 
     fn update_marker(&self) {
         let updates = &app().updates;
-        // A finished check is remembered (and saved at exit); a failed one is repeated next time.
-        if let Some(result) = updates.last_result().filter(|result| result.latest_version.is_some()) {
+        // A finished check is remembered (and saved at exit); a failed one is repeated in an hour.
+        if let Some((at, result)) = updates.last_check().filter(|(_, result)| result.latest_version.is_some()) {
             let mut settings = app().settings.borrow_mut();
-            settings.last_update_check = unix_time();
+            settings.last_update_check = at;
             settings.newer_version = result.is_update_available.then(|| result.latest_version_text.clone());
         }
         let available = app().settings.borrow().newer_version.as_deref().and_then(Version::parse).is_some_and(|newer| newer > updates.current_version());
@@ -1030,11 +1058,10 @@ impl WindowProc for MainWindow {
                         self.tick(true);
                     }
                     TIMER_UPDATE_CHECK => {
-                        unsafe { KillTimer(hwnd, TIMER_UPDATE_CHECK) };
+                        unsafe { SetTimer(hwnd, TIMER_UPDATE_CHECK, UPDATE_CHECK_MS, None) };
                         let updates = app().updates.clone();
                         // Once a day: the network and TLS libraries a check loads stay for good.
-                        let since = unix_time().checked_sub(app().settings.borrow().last_update_check);
-                        if since.is_none_or(|seconds| seconds >= 24 * 3600) && updates.last_result().is_none() && !updates.is_checking() {
+                        if is_check_due(app().settings.borrow().last_update_check, unix_time()) && !updates.is_checking() && !updates.is_downloading() {
                             crate::app::run_task(
                                 move || {
                                     updates.check();
@@ -1082,6 +1109,11 @@ impl WindowProc for MainWindow {
                 match (lparam & 0xFFFF) as u32 {
                     WM_LBUTTONDBLCLK => self.restore(),
                     WM_RBUTTONUP | WM_CONTEXTMENU => self.tray_menu(),
+                    // The pointer is on the icon. Only then are the figures in its tooltip looked at.
+                    // (Or was, before the icon was taken away: that must not bring it back.)
+                    WM_MOUSEMOVE if self.tray_shown.get() && self.tip_updated.get().is_none_or(|at| at.elapsed() >= TIP_AGE) => {
+                        self.show_tray();
+                    }
                     _ => {}
                 }
                 Some(0)
@@ -1168,8 +1200,13 @@ fn is_cloaked(hwnd: HWND) -> bool {
     cloaked != 0
 }
 
-fn unix_time() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+/// The process snapshot knows nothing of the GPU, but the performance sample of the same tick does.
+fn add_gpu_use(rows: &mut [ProcRow], perf: Option<&PerfSample>) {
+    if let Some(busy) = perf.and_then(|perf| perf.gpu_processes.as_ref()) {
+        for row in rows {
+            row.gpu_percent = Some(busy.iter().find(|(pid, _)| *pid == row.pid).map_or(0.0, |(_, percent)| *percent));
+        }
+    }
 }
 
 /// The work area of the monitor a window is on.

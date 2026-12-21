@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME};
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetProcessAffinityMask, GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS, SetPriorityClass,
-    SetProcessAffinityMask, TerminateProcess,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass, GetProcessAffinityMask, GetProcessTimes, HIGH_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE, ProcessPowerThrottling, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    SetProcessAffinityMask, SetProcessInformation, TerminateProcess,
 };
 
-use super::sampler::ProcRow;
+use super::sampler::{ProcRow, own_session_id, query_efficiency};
 use super::snapshot::Snapshot;
 use crate::win::shell::shell_execute;
 use crate::win::{Handle, eq_ignore_case, open_process};
@@ -146,12 +147,18 @@ pub fn end_process_tree(target: &ProcRow, all_rows: &[ProcRow]) -> Vec<u32> {
     failed
 }
 
-/// Ends every Explorer process and starts a fresh one.
+/// Ends Explorer and starts a fresh one.
 pub fn restart_explorer(all_rows: &[ProcRow]) -> Result<()> {
-    for row in all_rows.iter().filter(|row| eq_ignore_case(row.name(), "explorer")) {
+    for row in explorers(all_rows, own_session_id()) {
         let _ = terminate(row.pid, row.create_time);
     }
     shell_execute("explorer.exe", None, None)
+}
+
+/// Only those of one session: an administrator could also end the desktop of everybody else who
+/// is signed in, and only this one gets a new Explorer.
+fn explorers(rows: &[ProcRow], session: u32) -> impl Iterator<Item = &ProcRow> {
+    rows.iter().filter(move |row| row.session_id == session && eq_ignore_case(row.name(), "explorer"))
 }
 
 pub fn priority_class(name: &str) -> u32 {
@@ -171,6 +178,23 @@ pub fn set_priority(pid: u32, create_time: i64, priority_class: u32) -> Result<(
         return Err(Error::last());
     }
     Ok(())
+}
+
+/// Turns on what Task Manager calls efficiency mode, idle priority with the processor told to save
+/// power, or goes back to normal priority and leaves the processor to Windows.
+pub fn set_efficiency_mode(pid: u32, create_time: i64, on: bool) -> Result<()> {
+    let process = open_sampled(PROCESS_SET_INFORMATION, pid, create_time)?;
+    let (class, mask) = if on { (IDLE_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_EXECUTION_SPEED) } else { (NORMAL_PRIORITY_CLASS, 0) };
+    let state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: mask, StateMask: mask };
+    let set = unsafe { SetProcessInformation(process.raw(), ProcessPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32) != 0 && SetPriorityClass(process.raw(), class) != 0 };
+    if set { Ok(()) } else { Err(Error::last()) }
+}
+
+/// Asked now: the list can be some seconds behind, and shows only one status. Where Windows does not
+/// tell, idle priority is taken for it, or it could be turned on but never off again.
+pub fn is_in_efficiency_mode(pid: u32) -> bool {
+    let process = open_process(PROCESS_QUERY_LIMITED_INFORMATION, pid);
+    query_efficiency(&process).unwrap_or(true) && unsafe { GetPriorityClass(process.raw()) } == IDLE_PRIORITY_CLASS
 }
 
 /// The process's affinity mask and the system's, or `None` when access is denied.
@@ -210,7 +234,7 @@ pub fn swap_affinity(pid: u32, create_time: i64, expected: u64, mask: u64) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proc::{ProcessSampler, SampleOptions};
+    use crate::proc::{ProcStatus, ProcessSampler, SampleOptions};
     use std::process::{Command, Stdio};
 
     fn sample() -> Vec<ProcRow> {
@@ -291,6 +315,52 @@ mod tests {
         assert!(end_process_tree(row, &rows).is_empty());
         assert!(parent.wait().is_ok());
         sample_until("the second cmd should have ended", |rows| !rows.iter().any(|row| started.contains(&(row.pid, row.create_time))));
+    }
+
+    #[test]
+    fn only_the_explorer_of_this_session_is_restarted() {
+        let mut rows = sample();
+        let own = rows.iter().find(|row| row.pid == std::process::id()).expect("own row").session_id;
+        assert_eq!(own, own_session_id());
+        // Two signed-in users, each with a desktop, played by copies of one row.
+        let like = rows.swap_remove(0);
+        let row = |pid: u32, session_id: u32, name: &str| {
+            let mut row = like.clone();
+            (row.pid, row.session_id) = (pid, session_id);
+            row.identity = std::sync::Arc::new(crate::proc::ProcIdentity::named(name));
+            row
+        };
+        let rows = [row(100, own, "Explorer"), row(200, own + 1, "explorer"), row(300, own, "explorer++"), row(400, own, "explorer")];
+        assert_eq!(explorers(&rows, own).map(|row| row.pid).collect::<Vec<_>>(), [100, 400]);
+    }
+
+    #[test]
+    fn efficiency_mode_comes_and_goes_and_is_listed() {
+        let mut child = Command::new("cmd.exe").args(["/c", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().expect("spawn");
+        let mut sampler = ProcessSampler::new();
+        let mut look = |pid: u32| {
+            let mut rows = Vec::new();
+            sampler.invalidate(pid);
+            sampler.sample(SampleOptions { resolve: true, details: false }, &mut rows);
+            let row = rows.iter().find(|row| row.pid == pid).expect("child listed");
+            (row.create_time, row.status, row.base_priority)
+        };
+        let created = look(child.id()).0;
+        assert!(set_efficiency_mode(child.id(), created - 1, true).is_err(), "an earlier owner of the PID");
+        set_efficiency_mode(child.id(), created, true).expect("on");
+        // Before Windows 11 22H2 only the priority can be read.
+        let is_told = query_efficiency(&open_process(PROCESS_QUERY_LIMITED_INFORMATION, child.id())).is_some();
+        assert_eq!(look(child.id()), (created, if is_told { ProcStatus::Efficiency } else { ProcStatus::Running }, 4));
+        assert!(is_in_efficiency_mode(child.id()));
+        set_efficiency_mode(child.id(), created, false).expect("off");
+        assert_eq!(look(child.id()), (created, ProcStatus::Running, 8));
+        assert!(!is_in_efficiency_mode(child.id()) && !is_in_efficiency_mode(0));
+        // Idle priority alone is not efficiency mode.
+        set_priority(child.id(), created, priority_class("Idle")).expect("idle");
+        assert_eq!(look(child.id()), (created, ProcStatus::Running, 4));
+        assert_eq!(is_in_efficiency_mode(child.id()), !is_told);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

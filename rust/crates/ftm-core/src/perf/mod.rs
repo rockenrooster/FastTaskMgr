@@ -1,6 +1,6 @@
-//! System performance sampling. One [`PerfSampler::sample`] costs well under a millisecond
-//! and loads no performance-counter library, so it runs from startup, whichever page is
-//! shown, to keep the graph history current.
+//! System performance sampling. One [`PerfSampler::sample`] costs a millisecond or two and
+//! loads no performance-counter library, so it runs from startup, whichever page is shown, to
+//! keep the graph history current.
 
 pub mod cpu;
 pub mod disk;
@@ -100,6 +100,9 @@ pub struct PerfSample {
     pub disks: Vec<DiskSample>,
     pub networks: Vec<NetSample>,
     pub gpus: Vec<GpuSample>,
+    /// The processes that use the GPU, with the utilization of the engine each uses most; `None`
+    /// when Windows does not tell.
+    pub gpu_processes: Option<Vec<(u32, f64)>>,
 }
 
 impl PerfSample {
@@ -138,6 +141,8 @@ pub struct PerfSampler {
     gpu_info: Option<gpu::GpuInfo>,
     gpu_opening: Option<JoinHandle<(gpu::GpuSampler, Option<gpu::GpuInfo>)>>,
     last: Option<(Instant, PerfSample)>,
+    /// Whether that one had the figures only the Performance page shows.
+    last_detailed: bool,
 }
 
 impl Default for PerfSampler {
@@ -165,6 +170,7 @@ impl PerfSampler {
             gpu_info: if gpu_opening.is_none() { gpu::read_gpu_info() } else { None },
             gpu_opening,
             last: None,
+            last_detailed: false,
         }
     }
 
@@ -180,8 +186,13 @@ impl PerfSampler {
             last => (Instant::now(), self.measure(detailed, last.map(|(_, sample)| sample))),
         };
         if detailed {
+            if !(sample.repeated && self.last_detailed) {
+                // An average since it was last read: over a while, just after the page was opened.
+                sample.cpu_speed_ghz = self.cpu.speed_ghz();
+            }
             self.add_details(&mut sample);
         }
+        self.last_detailed = detailed;
         sample.uptime_ms = unsafe { GetTickCount64() };
         self.last = Some((at, sample.clone()));
         sample
@@ -191,7 +202,6 @@ impl PerfSampler {
     fn measure(&mut self, detailed: bool, last: Option<PerfSample>) -> PerfSample {
         let mut cpu_core_percents = Vec::new();
         let cpu_percent = self.cpu.sample_cores(&mut cpu_core_percents);
-        let cpu_speed_ghz = self.cpu.speed_ghz();
         let (total_memory_bytes, available_memory_bytes) = memory::sample_physical();
         let disks = self.disks.sample(detailed);
         let networks = self.networks.sample();
@@ -206,7 +216,7 @@ impl PerfSampler {
             cpu_percent,
             cpu_core_percents,
             cpu_info: Arc::clone(self.cpu.info()),
-            cpu_speed_ghz,
+            cpu_speed_ghz: last.as_ref().map_or(0.0, |last| last.cpu_speed_ghz),
             total_memory_bytes,
             available_memory_bytes,
             commit_total_bytes: last.as_ref().map_or(0, |last| last.commit_total_bytes),
@@ -220,6 +230,7 @@ impl PerfSampler {
             disks,
             networks,
             gpus,
+            gpu_processes: self.gpu.processes().map(<[_]>::to_vec),
         }
     }
 
@@ -286,7 +297,7 @@ mod tests {
         assert!(sample.total_memory_bytes > 0);
         assert!((0.0..=100.0).contains(&sample.memory_percent()));
         assert!((0.0..=100.0).contains(&sample.cpu_percent));
-        assert!(sample.uptime_ms > 0);
+        assert!(sample.uptime_ms > 0 && sample.cpu_speed_ghz > 0.0);
         assert_eq!(history.series("cpu").map(Series::len), Some(2));
         assert_eq!(history.series("memory").map(Series::len), Some(2));
         assert_eq!(history.core_count(), sample.cpu_core_percents.len());
@@ -298,7 +309,7 @@ mod tests {
         // Without the Performance page the graphs stay current; its other figures are repeated.
         std::thread::sleep(std::time::Duration::from_millis(260));
         let cheap = sampler.sample(Detail::History);
-        assert!(!cheap.repeated);
+        assert!(!cheap.repeated && cheap.cpu_speed_ghz == sample.cpu_speed_ghz);
         history.record(&cheap);
         assert_eq!(history.series("cpu").map(Series::len), Some(3));
         assert_eq!((cheap.handle_count, cheap.commit_total_bytes), (sample.handle_count, sample.commit_total_bytes));

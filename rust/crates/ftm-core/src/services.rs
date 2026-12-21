@@ -148,15 +148,13 @@ impl ServiceRepository {
     }
 }
 
-fn query_group(service: &ScHandle) -> String {
-    let mut needed = 0u32;
-    unsafe { QueryServiceConfigW(service.0, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return String::new();
-    }
+/// The most both queries below return. Asking for the size first would take as long as the answer,
+/// and with hundreds of services that shows.
+type ConfigBuffer = [u64; 1024];
 
-    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-    if unsafe { QueryServiceConfigW(service.0, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut needed) } == 0 {
+fn query_group(service: &ScHandle) -> String {
+    let (mut buffer, mut needed): (ConfigBuffer, u32) = ([0; 1024], 0);
+    if unsafe { QueryServiceConfigW(service.0, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &mut needed) } == 0 {
         return String::new();
     }
 
@@ -166,14 +164,8 @@ fn query_group(service: &ScHandle) -> String {
 }
 
 fn query_description(service: &ScHandle) -> String {
-    let mut needed = 0u32;
-    unsafe { QueryServiceConfig2W(service.0, SERVICE_CONFIG_DESCRIPTION, null_mut(), 0, &mut needed) };
-    if needed == 0 {
-        return String::new();
-    }
-
-    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-    if unsafe { QueryServiceConfig2W(service.0, SERVICE_CONFIG_DESCRIPTION, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut needed) } == 0 {
+    let (mut buffer, mut needed): (ConfigBuffer, u32) = ([0; 1024], 0);
+    if unsafe { QueryServiceConfig2W(service.0, SERVICE_CONFIG_DESCRIPTION, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &mut needed) } == 0 {
         return String::new();
     }
 

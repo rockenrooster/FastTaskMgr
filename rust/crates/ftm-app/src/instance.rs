@@ -136,9 +136,9 @@ pub fn activate_existing() -> bool {
     found
 }
 
-/// Closes every running copy of this program in the session the way Exit does, also one hidden
-/// in the tray, and waits for it. For the uninstaller: a running program cannot be deleted.
-pub fn close_running(exe_path: &str, wait: Duration) {
+/// The main windows of other running copies of this app, whichever their file, hidden ones too, each
+/// with its process.
+fn other_copies() -> Vec<(HWND, u32)> {
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
         unsafe {
             let mut class = [0u16; 128];
@@ -146,15 +146,21 @@ pub fn close_running(exe_path: &str, wait: Duration) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid != GetCurrentProcessId() && from_wide_nul(&class) == MAIN_CLASS {
-                (*(data as *mut Vec<(usize, u32)>)).push((hwnd as usize, pid));
+                (*(data as *mut Vec<(HWND, u32)>)).push((hwnd, pid));
             }
         }
         1
     }
 
-    let mut windows: Vec<(usize, u32)> = Vec::new();
-    unsafe { EnumWindows(Some(visit), &mut windows as *mut Vec<(usize, u32)> as LPARAM) };
-    for (hwnd, pid) in windows {
+    let mut windows: Vec<(HWND, u32)> = Vec::new();
+    unsafe { EnumWindows(Some(visit), &mut windows as *mut Vec<(HWND, u32)> as LPARAM) };
+    windows
+}
+
+/// Closes every running copy of this program in the session the way Exit does, also one hidden
+/// in the tray, and waits for it. For the uninstaller: a running program cannot be deleted.
+pub fn close_running(exe_path: &str, wait: Duration) {
+    for (hwnd, pid) in other_copies() {
         let process = open_process(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, pid);
         let (mut path, mut length) = ([0u16; 1024], 1024u32);
         if process.is_valid()
@@ -162,7 +168,7 @@ pub fn close_running(exe_path: &str, wait: Duration) {
             && eq_ignore_case(&from_wide(&path[..length as usize]), exe_path)
         {
             unsafe {
-                PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 WaitForSingleObject(process.raw(), wait.as_millis() as u32);
             }
         }
@@ -212,11 +218,15 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .expect("copy");
-        std::thread::sleep(Duration::from_millis(700));
-        assert!(copy.try_wait().expect("state").is_none(), "running");
+        // On a busy PC it can take seconds to get its window.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !other_copies().iter().any(|(_, pid)| *pid == copy.id()) {
+            assert!(Instant::now() < deadline && copy.try_wait().expect("state").is_none(), "no window");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         close_running(r"C:\Other\FastTaskMgrRust.exe", Duration::from_secs(1));
         assert!(copy.try_wait().expect("state").is_none(), "another program's copy is left alone");
-        close_running(&exe.to_string_lossy(), Duration::from_secs(5));
+        close_running(&exe.to_string_lossy(), Duration::from_secs(30));
         let ended = copy.try_wait().expect("state").is_some();
         let _ = copy.kill();
         assert!(ended);

@@ -6,6 +6,30 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+### Added
+- Processes and Details have a GPU column: how busy each program keeps the part of the graphics card it uses most, as in Task Manager.
+- Efficiency mode, in the right-click menu of a process: idle priority, with the processor told to save power. The Status column shows which programs are in it, such as a browser's background tabs (Windows 11 22H2 and later).
+- "Run new task" on the Processes page opens Windows' Run dialog. Programs get the app's own rights, and the dialog says so when those are an administrator's.
+- "Switch to" in the right-click menu on Processes brings a program's window to the front.
+- Typing in a list jumps to the next name that starts with what you type.
+- Pointing at the notification area icon shows how much CPU and memory is in use right now.
+- The right-click menu on Details marks the priority a process has.
+### Changed
+- Network graphs scale to the traffic, and say in the corner what their top stands for, such as "10 Mbps". Before, they were drawn against all the link could carry, which left most of them a flat line.
+- Without administrator rights, Path, Description and Company are now also filled in for services and for programs that run as administrator.
+- The Services page keeps itself up to date while it is open, loads about 30% faster the first time, and its menu only offers what can be done with the service.
+- On a PC with many programs running, the list of processes is there sooner when the app starts or a page is opened (after 14 instead of 26 ms with 700 processes). Windows was asked twice when the list was longer than expected.
+- Background cores take over 40% less processor time, and look for new programs once a minute instead of every ten seconds while nobody is at the PC.
+### Fixed
+- "Minimize on use" and "Confirm before efficiency mode" in Settings did nothing. The first now minimizes the app after "Switch to", the second asks before efficiency mode is turned on.
+- Updates were looked for only once, right after the start. An app that runs for weeks in the notification area never heard of a new version, and a check that failed, for example because there was no network yet after signing in, was not repeated. The app now looks once a day, and again an hour after a failed check.
+- Restart Explorer also ended the Explorer of other signed-in users when the app ran as administrator.
+- Ending many processes at once showed a message for each one that could not be ended. It is now one message for all.
+- Ending FastTaskMgr Rust from its own list left the programs on the background cores limited. It now exits as usual, and after the others when it is one of several.
+- After "Go to details" for a process that had just ended, the selection could jump to another process that got the same PID later.
+- The window comes back on a screen when the monitor it was on is gone.
+- The notification area icon's menu said "0 processes on background cores" when the PC was too busy to count them.
+
 ## 0.2.0.8 - 2026-12-20
 
 ### Fixed

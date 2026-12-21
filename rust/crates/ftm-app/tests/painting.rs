@@ -26,6 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use ftm_core::settings::{Program, Settings, UpdateSpeed, data_dir};
+use ftm_core::win::window::main_window;
 use ftm_core::win::{Handle, from_wide, to_wide};
 
 const PAGES: [&str; 7] = ["Processes", "Performance", "Startup apps", "Users", "Details", "Services", "Settings"];
@@ -53,6 +54,8 @@ fn nothing_on_the_window_is_stale() {
         // SAFETY: as above; the app takes a copy when it starts.
         unsafe { std::env::set_var("FASTTASKMGR_DEV_DPI", dpi.to_string()) };
         let app = App::start(&name, width, height);
+        // The window "Switch to" would bring forward: this one, not one of the hidden ones it has too.
+        assert_eq!(main_window(app.pid), Some(app.window));
         app.sees_what_is_wrong();
         app.is_right(|| scroll_settings(&app, width, height));
         for name in PAGES.into_iter().filter(|_| all) {
@@ -134,6 +137,7 @@ fn resize(app: &App, page: &str, width: i32, height: i32) -> Vec<String> {
 }
 
 struct App {
+    pid: u32,
     process: Handle,
     /// Ends the app with the test, however that ends: nobody could see that it is still there.
     _job: Handle,
@@ -149,7 +153,7 @@ impl App {
         settings.save().expect("settings");
 
         let mut desktop = to_wide(desktop);
-        let (process, job) = unsafe {
+        let (pid, process, job) = unsafe {
             let job = Handle::new(CreateJobObjectW(null(), null()));
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -160,13 +164,13 @@ impl App {
             assert_ne!(CreateProcessW(exe.as_ptr(), null_mut(), null(), null(), 0, 0, null(), null(), &startup, &mut started), 0, "{}", std::io::Error::last_os_error());
             drop(Handle::new(started.hThread));
             assert_ne!(AssignProcessToJobObject(job.raw(), started.hProcess), 0);
-            (Handle::new(started.hProcess), job)
+            (started.dwProcessId, Handle::new(started.hProcess), job)
         };
         let window = wait_for("the window", || {
             let window = unsafe { FindWindowExW(null_mut(), null_mut(), to_wide("FastTaskMgr.Main").as_ptr(), null()) };
             (!window.is_null() && visible(window)).then_some(window)
         });
-        App { process, _job: job, window }
+        App { pid, process, _job: job, window }
     }
 
     fn close(self) {

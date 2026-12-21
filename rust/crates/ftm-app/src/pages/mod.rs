@@ -3,6 +3,7 @@
 
 pub mod details;
 pub mod performance;
+mod process_actions;
 pub mod processes;
 pub mod services;
 pub mod settings;
@@ -301,7 +302,7 @@ impl<M: GridModel> Grid<M> {
 
     fn update(&self, rows: Option<Rc<Vec<M::Row>>>) {
         let keys = self.table.selected_keys(&*self.view.borrow());
-        {
+        crate::dev::time("table_order", || {
             let mut view = self.view.borrow_mut();
             if let Some(rows) = rows {
                 view.rows = rows;
@@ -317,7 +318,7 @@ impl<M: GridModel> Grid<M> {
                 let ordering = keys[*a].compare(&keys[*b]);
                 if descending { ordering.reverse() } else { ordering }
             });
-        }
+        });
         self.table.refresh(&*self.view.borrow(), &keys);
     }
 
@@ -379,6 +380,13 @@ impl<M: GridModel> Grid<M> {
 /// is not on screen, and the selection with it.
 pub fn process_key(row: &ftm_core::proc::ProcRow) -> u64 {
     (row.create_time as u64).rotate_left(32) ^ row.pid as u64
+}
+
+/// The GPU column: blank while the figure is not known.
+fn push_gpu(out: &mut String, row: &ftm_core::proc::ProcRow) {
+    if let Some(percent) = row.gpu_percent {
+        ftm_core::format::push_percent(out, percent);
+    }
 }
 
 /// True when the decimal form of `value` contains `needle` (a process ID search).

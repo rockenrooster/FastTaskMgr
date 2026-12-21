@@ -5,11 +5,12 @@
 use std::cell::RefCell;
 
 use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_TOP};
+use windows_sys::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_TOP};
 
 use super::gdi::mix;
 use super::paint::{Scratch, Surface};
 use super::theme::{Metrics, Theme};
+use ftm_core::format;
 use ftm_core::perf::Series;
 
 thread_local! {
@@ -17,9 +18,36 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch::new()) };
 }
 
+/// What the top edge of a graph stands for.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Top {
+    pub percent: f32,
+    /// Shown in the corner, where it is not simply 100%.
+    pub label: String,
+}
+
+impl Top {
+    pub const FULL: Top = Top { percent: 100.0, label: String::new() };
+
+    /// Most traffic is a tiny part of what the link could carry, and drawn to that scale it is a
+    /// flat line. So the top is the first round figure above the busiest moment on the graph, as in
+    /// Task Manager.
+    pub fn of_network(series: Option<&Series>, link_bits_per_second: i64) -> Top {
+        const LOWEST: i64 = 100_000;
+        if link_bits_per_second <= 0 {
+            return Top::FULL;
+        }
+        let busiest = series.map_or(0.0, |series| series.iter().fold(0.0, f32::max)) as f64 / 100.0 * link_bits_per_second as f64;
+        let mut steps = (0..).flat_map(|zeros| [1, 2, 5].map(|digit| LOWEST.saturating_mul(10i64.saturating_pow(zeros)).saturating_mul(digit)));
+        let top = steps.find(|step| *step as f64 >= busiest).unwrap_or(i64::MAX).min(link_bits_per_second);
+        Top { percent: (top as f64 / link_bits_per_second as f64 * 100.0) as f32, label: format::bits_per_second(top).replace(".0 ", " ") }
+    }
+}
+
 /// Draws one graph into `bounds`, over a background the caller already painted.
-/// Compact graphs (sidebar tiles) have no grid and no caption.
-pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, line_color: u32, back: u32, compact: bool, caption: &str, theme: &Theme, metrics: &Metrics) {
+/// Compact graphs (sidebar tiles) have no grid and no texts.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, top: &Top, line_color: u32, back: u32, compact: bool, caption: &str, theme: &Theme, metrics: &Metrics) {
     if !surface.visible(&bounds) || bounds.right - bounds.left < 4 || bounds.bottom - bounds.top < 4 {
         return;
     }
@@ -50,7 +78,7 @@ pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, line_c
                 let count = series.len();
                 let floor = (bounds.bottom - 1) as f32;
                 for (index, value) in series.iter().enumerate() {
-                    let y = floor - value / 100.0 * (height - 1) as f32;
+                    let y = floor - (value / top.percent).min(1.0) * (height - 1) as f32;
                     points.push((sample_x(&bounds, index, count), y));
                 }
 
@@ -62,12 +90,13 @@ pub fn draw(surface: &mut Surface, bounds: RECT, series: Option<&Series>, line_c
         });
     }
 
-    if !compact && !caption.is_empty() {
+    if !compact {
         let inset = metrics.px(8);
-        // One line high, so only the strip that shows the caption draws it.
-        let top = bounds.top + inset;
-        let caption_bounds = RECT { left: bounds.left + inset, top, right: bounds.right - 1, bottom: (top + metrics.line).min(bounds.bottom - 1) };
-        surface.draw_text(&caption_bounds, caption, metrics.font, theme.fore, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // One line high, so only the strip that shows them draws the texts.
+        let line = bounds.top + inset;
+        let texts = RECT { left: bounds.left + inset, top: line, right: bounds.right - 1, bottom: (line + metrics.line).min(bounds.bottom - 1) };
+        surface.draw_text(&texts, caption, metrics.font, theme.fore, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+        surface.draw_text(&RECT { right: bounds.right - inset, ..texts }, &top.label, metrics.font, theme.dim, DT_RIGHT | DT_TOP | DT_SINGLELINE);
     }
 }
 
@@ -146,6 +175,29 @@ mod tests {
         let full = ftm_core::perf::HISTORY_LENGTH;
         assert_eq!(sample_x(&bounds, 0, full), 10.0);
         assert_eq!(sample_x(&bounds, full - 1, full), 110.0);
+    }
+
+    #[test]
+    fn a_network_graph_grows_with_the_traffic() {
+        let top = |link: i64, busiest_bits: &[f64]| {
+            let mut series = Series::default();
+            busiest_bits.iter().for_each(|bits| series.push(bits / link as f64 * 100.0));
+            Top::of_network(Some(&series), link)
+        };
+        const GBIT: i64 = 1_000_000_000;
+        assert_eq!(top(GBIT, &[0.0, 0.0]), Top { percent: 0.01, label: "100 Kbps".into() });
+        assert_eq!(top(GBIT, &[90e3, 9.3e6, 2e6]), Top { percent: 1.0, label: "10 Mbps".into() });
+        assert_eq!(top(GBIT, &[450e6]).label, "500 Mbps");
+        // Never above what the link can carry, which need not be a round figure.
+        assert_eq!(top(GBIT, &[999e6]), Top { percent: 100.0, label: "1 Gbps".into() });
+        assert_eq!(top(2 * GBIT + GBIT / 2, &[2.2e9]), Top { percent: 100.0, label: "2.5 Gbps".into() });
+        assert_eq!(top(54_000, &[1e3]), Top { percent: 100.0, label: "54 Kbps".into() });
+        // The busiest moment always fits.
+        for busiest in 1..2000 {
+            let busiest = busiest as f64 * 497e3;
+            assert!(top(GBIT, &[busiest]).percent as f64 * 1.000_001 >= busiest / 1e7, "{busiest}");
+        }
+        assert_eq!((Top::of_network(None, 0), Top::of_network(None, GBIT).label.as_str()), (Top::FULL, "100 Kbps"));
     }
 
     #[test]

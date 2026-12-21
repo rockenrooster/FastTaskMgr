@@ -5,6 +5,10 @@
 
 use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 
+/// Room for some 17,000 threads. Most of a read's cost is the kernel looking at every thread, which
+/// it also does for a buffer that turns out too small, so a wrong first guess doubles the cost.
+const FIRST_GUESS: usize = 2 * 1024 * 1024;
+
 const SYSTEM_PROCESS_INFORMATION: i32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 const THREAD_STATE_WAIT: u32 = 5;
@@ -39,7 +43,7 @@ const OFF_WAIT_REASON: usize = 72;
 
 /// One process from the snapshot. The image name borrows the snapshot buffer, so steady
 /// samples allocate no strings.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RawProcess<'a> {
     pub pid: u32,
     pub parent_pid: u32,
@@ -67,6 +71,10 @@ pub struct Snapshot {
     // u64 storage keeps the buffer 8-byte aligned, as the kernel's layout assumes.
     buffer: Vec<u64>,
     length: usize,
+    /// What the last read took, or 0 before the first. Remembered when the buffer is given back.
+    needed: usize,
+    #[cfg(test)]
+    calls: u32,
 }
 
 impl Default for Snapshot {
@@ -77,22 +85,38 @@ impl Default for Snapshot {
 
 impl Snapshot {
     pub fn new() -> Self {
-        Self { buffer: Vec::new(), length: 0 }
+        Self {
+            buffer: Vec::new(),
+            length: 0,
+            needed: 0,
+            #[cfg(test)]
+            calls: 0,
+        }
     }
 
     /// Takes a new snapshot. Returns false when the system call fails.
     pub fn read(&mut self) -> bool {
         self.length = 0;
-        if self.buffer.is_empty() && !self.allocate(1024 * 1024) {
+        // Not much more than needed, as the kernel locks the whole buffer on each call, which keeps
+        // all of it in memory. But the first guess can be, so the next read makes up for that.
+        let roomy = if self.needed == 0 { FIRST_GUESS } else { with_room(self.needed) };
+        let capacity = self.buffer.len() * 8;
+        let fits = capacity > 0 && capacity >= self.needed + self.needed / 32 && capacity <= roomy + roomy / 2;
+        if !fits && !self.allocate(roomy) {
             return false;
         }
 
         for _ in 0..8 {
             let capacity = self.buffer.len() * 8;
             let mut returned = 0u32;
+            #[cfg(test)]
+            {
+                self.calls += 1;
+            }
             let status = unsafe { NtQuerySystemInformation(SYSTEM_PROCESS_INFORMATION, self.buffer.as_mut_ptr().cast(), capacity as u32, &mut returned) };
             if status >= 0 {
                 self.length = (returned as usize).min(capacity);
+                self.needed = self.length;
                 return true;
             }
 
@@ -100,10 +124,8 @@ impl Snapshot {
                 return false;
             }
 
-            // Grow-only: the size is kept for later samples. Only an eighth more than needed, as
-            // the kernel locks the whole buffer on each call, which keeps all of it in memory.
-            let needed = (returned as usize).max(capacity);
-            if !self.allocate(needed + needed / 8) {
+            self.needed = (returned as usize).max(capacity);
+            if !self.allocate(with_room(self.needed)) {
                 return false;
             }
         }
@@ -111,7 +133,7 @@ impl Snapshot {
         false
     }
 
-    /// Gives the buffer back (a megabyte or more) until the next [`Snapshot::read`].
+    /// Gives the buffer back (up to a megabyte or more) until the next [`Snapshot::read`].
     pub fn release(&mut self) {
         self.buffer = Vec::new();
         self.length = 0;
@@ -141,6 +163,11 @@ impl Snapshot {
     pub fn byte_len(&self) -> usize {
         self.length
     }
+}
+
+/// Enough for the processes that start before the next read.
+fn with_room(needed: usize) -> usize {
+    needed + needed / 8 + 64 * 1024
 }
 
 pub struct Processes<'a> {
@@ -260,6 +287,29 @@ mod tests {
         assert_eq!(idle.pid, 0);
         assert!(idle.name.is_empty());
         assert!(snapshot.processes().count() > 10);
+    }
+
+    #[test]
+    fn a_read_asks_windows_once_also_after_the_buffer_was_given_back() {
+        let mut snapshot = Snapshot::new();
+        assert!(snapshot.read());
+        let mut calls_after_release = || {
+            snapshot.release();
+            assert_eq!(snapshot.processes().count(), 0);
+            let before = snapshot.calls;
+            assert!(snapshot.read() && snapshot.processes().count() > 10);
+            assert!(snapshot.buffer.len() * 8 < snapshot.length * 2 + 128 * 1024, "{} for {}", snapshot.buffer.len() * 8, snapshot.length);
+            snapshot.calls - before
+        };
+        // Other tests start programs by the hundred, which can take more than the spare room.
+        assert!((0..5).any(|_| calls_after_release() == 1));
+
+        // A buffer that is far too small is no harm, and neither is the first guess.
+        snapshot.needed = 5000;
+        snapshot.release();
+        assert!(snapshot.read() && snapshot.needed > 5000);
+        assert!(snapshot.allocate(8 * FIRST_GUESS) && snapshot.read());
+        assert!(snapshot.buffer.len() * 8 < FIRST_GUESS * 4, "the next read gives back what the first guess took");
     }
 
     #[test]

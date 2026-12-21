@@ -27,7 +27,7 @@ use ftm_core::win::to_wide;
 use super::{Change, Page, PageKind, common_message};
 use crate::app::app;
 use crate::ui::gdi::{rgb, text_width};
-use crate::ui::graph::{self, grid_cell, grid_columns};
+use crate::ui::graph::{self, Top, grid_cell, grid_columns};
 use crate::ui::menu::Menu;
 use crate::ui::paint::{Surface, paint_buffered};
 use crate::ui::theme::{ControlStyle, style_control};
@@ -57,6 +57,8 @@ struct Item {
     title: String,
     subtitle: String,
     color: u32,
+    /// Bits per second a network adapter can carry; 0 for everything else.
+    link_speed: i64,
 }
 
 #[derive(Default, PartialEq)]
@@ -67,6 +69,7 @@ enum DetailGraph {
         key: String,
         caption: String,
         color: u32,
+        link_speed: i64,
     },
     Cores {
         count: usize,
@@ -388,6 +391,20 @@ impl PerformancePage {
         (0..state.visible.len()).find(|index| win::contains(&self.tile_rect(*index, width, state.sidebar_scroll), x, y))
     }
 
+    /// Moves the highlight to the tile under the mouse, and repaints only the two it concerns.
+    fn set_hover(&self, sidebar: HWND, hover: Option<usize>) {
+        let (previous, scroll) = {
+            let mut state = self.state.borrow_mut();
+            (std::mem::replace(&mut state.hover, hover), state.sidebar_scroll)
+        };
+        if previous != hover {
+            let (width, _) = client_size(sidebar);
+            for tile in [previous, hover].into_iter().flatten() {
+                win::invalidate_rect(sidebar, &self.tile_rect(tile, width, scroll));
+            }
+        }
+    }
+
     fn paint_sidebar(&self, hwnd: HWND) {
         let app = app();
         let theme = app.theme.get();
@@ -413,7 +430,8 @@ impl PerformancePage {
                 surface.fill(&tile, back);
 
                 let graph_bounds = self.tile_graph(&tile);
-                graph::draw(surface, graph_bounds, history.series(&item.key), item.color, back, true, "", &theme, &metrics);
+                let series = history.series(&item.key);
+                graph::draw(surface, graph_bounds, series, &Top::of_network(series, item.link_speed), item.color, back, true, "", &theme, &metrics);
 
                 let text_left = graph_bounds.right + metrics.px(10);
                 let title = rect(text_left, tile.top + metrics.px(7), tile.right - metrics.px(4), tile.top + metrics.px(7) + title_height);
@@ -720,16 +738,9 @@ impl PerformancePage {
             WM_MOUSEMOVE => {
                 match part {
                     Part::Sidebar => {
-                        let hover = self.sidebar_tile_at(x_of(lparam), y_of(lparam));
-                        let changed = {
-                            let mut state = self.state.borrow_mut();
-                            let changed = state.hover != hover;
-                            state.hover = hover;
-                            !std::mem::replace(&mut state.tracking_sidebar, true) || changed
-                        };
-                        if changed {
+                        self.set_hover(hwnd, self.sidebar_tile_at(x_of(lparam), y_of(lparam)));
+                        if !std::mem::replace(&mut self.state.borrow_mut().tracking_sidebar, true) {
                             track_leave(hwnd);
-                            invalidate(hwnd);
                         }
                     }
                     Part::Stats => {
@@ -754,22 +765,17 @@ impl PerformancePage {
                 None
             }
             WM_MOUSELEAVE => {
-                {
-                    let mut state = self.state.borrow_mut();
-                    match part {
-                        Part::Sidebar => {
-                            state.tracking_sidebar = false;
-                            state.hover = None;
-                        }
-                        Part::Stats => {
-                            state.tracking_stats = false;
-                            state.stats_hover = None;
-                        }
-                        Part::Detail => {}
+                match part {
+                    Part::Sidebar => {
+                        self.state.borrow_mut().tracking_sidebar = false;
+                        self.set_hover(hwnd, None);
                     }
-                }
-                if matches!(part, Part::Sidebar) {
-                    invalidate(hwnd);
+                    Part::Stats => {
+                        let mut state = self.state.borrow_mut();
+                        state.tracking_stats = false;
+                        state.stats_hover = None;
+                    }
+                    Part::Detail => {}
                 }
                 Some(0)
             }
@@ -1018,7 +1024,10 @@ fn set_scroll(hwnd: HWND, content: i32, page: i32, position: i32) {
 fn draw_graphs(surface: &mut Surface, graph: &DetailGraph, area: &RECT, history: &ftm_core::perf::History, theme: &crate::ui::theme::Theme, metrics: &crate::ui::theme::Metrics) {
     match graph {
         DetailGraph::None => {}
-        DetailGraph::Single { key, caption, color } => graph::draw(surface, *area, history.series(key), *color, theme.back, false, caption, theme, metrics),
+        DetailGraph::Single { key, caption, color, link_speed } => {
+            let series = history.series(key);
+            graph::draw(surface, *area, series, &Top::of_network(series, *link_speed), *color, theme.back, false, caption, theme, metrics);
+        }
         DetailGraph::Cores { count } => {
             let columns = grid_columns(*count);
             let mut caption = String::new();
@@ -1027,14 +1036,14 @@ fn draw_graphs(surface: &mut Surface, graph: &DetailGraph, area: &RECT, history:
                 caption.clear();
                 caption.push_str("CPU ");
                 format::push_u64(&mut caption, index as u64);
-                graph::draw(surface, cell, history.core(index), CPU_COLOR, theme.back, false, &caption, theme, metrics);
+                graph::draw(surface, cell, history.core(index), &Top::FULL, CPU_COLOR, theme.back, false, &caption, theme, metrics);
             }
         }
         DetailGraph::Members { members } => {
             let columns = if members.len() <= 2 { 1 } else { 2 };
             for (index, (key, caption)) in members.iter().enumerate() {
                 let cell = grid_cell(area, index, members.len(), columns, metrics.px(2));
-                graph::draw(surface, cell, history.series(key), DISK_COLOR, theme.back, false, caption, theme, metrics);
+                graph::draw(surface, cell, history.series(key), &Top::FULL, DISK_COLOR, theme.back, false, caption, theme, metrics);
             }
         }
     }
@@ -1103,6 +1112,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
             title: "CPU".into(),
             subtitle: format!("{}%  {} GHz{}", whole(sample.cpu_percent), format::fixed(sample.cpu_speed_ghz, 2), temperature_suffix(readings.cpu_temperature_celsius)),
             color: CPU_COLOR,
+            link_speed: 0,
         },
         Item {
             key: "memory".into(),
@@ -1114,6 +1124,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
                 whole(sample.memory_percent())
             ),
             color: MEMORY_COLOR,
+            link_speed: 0,
         },
     ];
 
@@ -1129,10 +1140,17 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
                 rate(disk.write_bytes_per_second)
             ),
             color: DISK_COLOR,
+            link_speed: 0,
         });
     }
     for network in &sample.networks {
-        items.push(Item { key: network.key.clone(), title: network.name.clone(), subtitle: network_subtitle(network), color: NETWORK_COLOR });
+        items.push(Item {
+            key: network.key.clone(),
+            title: network.name.clone(),
+            subtitle: network_subtitle(network),
+            color: NETWORK_COLOR,
+            link_speed: network.link_speed_bits_per_second,
+        });
     }
     for gpu in &sample.gpus {
         items.push(Item {
@@ -1140,6 +1158,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
             title: gpu.name.clone(),
             subtitle: format!("{}%{}  {}", whole(gpu.utilization_percent), temperature_suffix(readings.gpu_temperature_celsius), gpu_memory_text(gpu)),
             color: GPU_COLOR,
+            link_speed: 0,
         });
     }
     items
@@ -1159,7 +1178,7 @@ fn build_detail(state: &mut State, sample: &PerfSample, readings: &HardwareReadi
     };
     state.title = item.title.clone();
     state.subtitle = if item.key == "cpu" { sample.cpu_info.name.clone() } else { item.subtitle.clone() };
-    let single = DetailGraph::Single { key: item.key.clone(), caption: item.title.clone(), color: item.color };
+    let single = DetailGraph::Single { key: item.key.clone(), caption: item.title.clone(), color: item.color, link_speed: item.link_speed };
     let key = item.key.clone();
 
     if key == "cpu" {

@@ -185,6 +185,7 @@ mod tests {
             disks: disks.iter().map(|key| super::super::DiskSample { key: (*key).into(), active_percent: 80.0, ..Default::default() }).collect(),
             networks: Vec::new(),
             gpus: Vec::new(),
+            gpu_processes: None,
         };
         let mut history = History::new();
         for _ in 0..30 {

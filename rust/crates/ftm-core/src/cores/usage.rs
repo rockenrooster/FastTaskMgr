@@ -115,17 +115,19 @@ fn same(a: &Program, b: &Program) -> bool {
 pub(super) struct Meter {
     pub usage: Usage,
     last_look: Option<Instant>,
+    was_there: bool,
     cpu_times: HashMap<Id, u64>,
     /// Program files already looked up; `None` when the process cannot be opened.
     paths: HashMap<Id, Option<String>>,
 }
 
 impl Meter {
-    /// Counts what was used since the last look, if somebody was `there`.
+    /// Counts what was used since the last look, if somebody is `there` and was so then.
     pub fn look(&mut self, tree: &Tree, rules: &Rules, there: bool) {
         let now = Instant::now();
         let elapsed = self.last_look.replace(now).map(|last| now - last);
-        self.count(tree, rules, elapsed.filter(|_| there), &mut |node| image_path(node.id.0));
+        let stayed = std::mem::replace(&mut self.was_there, there) && there;
+        self.count(tree, rules, elapsed.filter(|_| stayed), &mut |node| image_path(node.id.0));
     }
 
     fn count(&mut self, tree: &Tree, rules: &Rules, elapsed: Option<Duration>, find_path: &mut dyn FnMut(&Node) -> Option<String>) {
@@ -280,6 +282,20 @@ mod tests {
         assert_eq!(usage.seconds, 20.0);
         let found: Vec<(&str, f64)> = usage.programs.iter().map(|entry| (entry.program.exe.as_str(), entry.ms)).collect();
         assert_eq!(found, [("kopia.exe", 300.0), ("claude.exe", 2100.0)], "the editor has a window, and 5 ms are noise");
+    }
+
+    #[test]
+    fn time_before_somebody_came_back_is_not_counted() {
+        let mut meter = Meter::default();
+        let mut seconds = |there: bool| {
+            meter.look(&Tree::default(), &Rules::default(), there);
+            std::thread::sleep(Duration::from_millis(5));
+            meter.usage.seconds
+        };
+        assert_eq!((seconds(false), seconds(true)), (0.0, 0.0), "was away until now");
+        let stayed = seconds(true);
+        assert!(stayed > 0.0);
+        assert_eq!(seconds(false), stayed, "has left since");
     }
 
     #[test]

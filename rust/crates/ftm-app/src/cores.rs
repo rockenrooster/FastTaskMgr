@@ -25,6 +25,8 @@ use crate::ui::win::message_box;
 
 /// Children inherit the limit, so this only has to find programs that were just started.
 const PASS: Duration = Duration::from_secs(10);
+/// The same while nobody is there: they have all cores anyway. Coming back brings a pass soon.
+const AWAY_PASS: Duration = Duration::from_secs(60);
 /// The first pass after a switch, which also looks for processes that missed it.
 const SOON: Duration = Duration::from_secs(1);
 /// How soon the end of an absence without input is noticed.
@@ -144,11 +146,12 @@ impl Cores {
         self.send(Command::Pause(pause));
     }
 
-    /// How many processes are limited, counted now.
+    /// How many processes are limited, counted now. `None` when that takes too long: the engine runs
+    /// at idle priority while the window is hidden, and a menu is waiting for this.
     pub fn count(&self) -> Option<usize> {
         let (reply, answer) = channel();
         self.send(Command::Count(reply));
-        answer.recv_timeout(Duration::from_millis(500)).ok()
+        answer.recv_timeout(Duration::from_millis(200)).ok()
     }
 
     /// The processor time programs have used while somebody was at the PC. While the feature is
@@ -262,7 +265,7 @@ impl Limiter {
                         self.engine.in_front(pid);
                     }
                 }
-                self.next_pass = Instant::now() + PASS;
+                self.next_pass = Instant::now() + if self.somebody_there || !self.engine.is_settled() { PASS } else { AWAY_PASS };
             }
             if state != State::Elsewhere && Instant::now() >= self.next_save {
                 self.save_usage();
@@ -355,7 +358,19 @@ pub fn processes(count: usize) -> String {
     format!("{count} process{}", if count == 1 { "" } else { "es" })
 }
 
-/// The second line of the notification area icon's tooltip.
+/// The first line of the notification area icon's menu, with the number of processes if known.
+pub fn menu_status(state: State, count: Option<usize>) -> Option<String> {
+    let count = count.map(processes);
+    let programs = count.as_deref().unwrap_or("programs");
+    match state {
+        State::Limited => Some(format!("{} on background cores", count.as_deref().unwrap_or("Programs"))),
+        State::Paused => Some(format!("Paused: {programs} with all cores")),
+        State::Away => Some(format!("You're away: {programs} with all cores")),
+        State::Off | State::Elsewhere => None,
+    }
+}
+
+/// The last line of the notification area icon's tooltip.
 pub fn tooltip(state: State) -> Option<&'static str> {
     match state {
         State::Off => None,
@@ -424,6 +439,15 @@ mod tests {
         assert!(!another_copy(), "taken");
         drop(first);
         assert!(another_copy(), "free again");
+    }
+
+    #[test]
+    fn the_menu_does_not_make_up_a_number() {
+        assert_eq!(menu_status(State::Limited, Some(212)).as_deref(), Some("212 processes on background cores"));
+        assert_eq!(menu_status(State::Limited, None).as_deref(), Some("Programs on background cores"));
+        assert_eq!(menu_status(State::Paused, Some(1)).as_deref(), Some("Paused: 1 process with all cores"));
+        assert_eq!(menu_status(State::Away, None).as_deref(), Some("You're away: programs with all cores"));
+        assert_eq!((menu_status(State::Off, None), menu_status(State::Elsewhere, Some(3))), (None, None));
     }
 
     #[test]

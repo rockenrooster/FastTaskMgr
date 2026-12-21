@@ -13,11 +13,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::w;
 
 use ftm_core::format;
-use ftm_core::proc::actions::{self, PRIORITY_NAMES, is_critical, priority_class};
+use ftm_core::proc::actions::{self, PRIORITY_NAMES, priority_class};
 use ftm_core::proc::{ProcRow, SampleOptions, push_priority_name};
 use ftm_core::win::{shell, to_wide};
 
-use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, TOOLBAR_HEIGHT, TOOLBAR_PADDING, BUTTON_HEIGHT, SortKey, Toolbar, common_message, has, number_contains, process_key};
+use super::process_actions::{add_efficiency_item, end_selected, end_selected_tree, toggle_efficiency, with_selected};
+use super::{
+    BUTTON_HEIGHT, Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, TOOLBAR_HEIGHT, TOOLBAR_PADDING, Toolbar, common_message, has, number_contains, process_key, push_gpu,
+};
 use crate::app::app;
 use crate::cores;
 use crate::dialogs::affinity;
@@ -43,14 +46,16 @@ const MENU_OPEN_LOCATION: u32 = 4;
 const MENU_PROPERTIES: u32 = 5;
 const MENU_SEARCH_ONLINE: u32 = 6;
 const MENU_CORES: u32 = 7;
+const MENU_EFFICIENCY: u32 = 8;
 const MENU_PRIORITY_BASE: u32 = 100;
 
-static COLUMNS: [Column; 16] = [
+static COLUMNS: [Column; 17] = [
     column("Name", 170),
     column("PID", 72),
     column("Status", 112),
     column("User", 170),
     column_desc("CPU", 72),
+    column_desc("GPU", 72),
     column_desc("Memory", 102),
     column_desc("Working set", 102),
     column_desc("Private working set", 140),
@@ -78,21 +83,22 @@ impl GridModel for DetailsModel {
             2 => out.push_str(row.status.as_str()),
             3 => out.push_str(identity.user().unwrap_or("")),
             4 => format::push_percent(out, row.cpu_percent),
-            5 => format::push_bytes_u64(out, row.memory),
-            6 => format::push_bytes_u64(out, row.working_set),
-            7 => format::push_bytes_u64(out, row.private_working_set),
-            8 => format::push_bytes_u64(out, row.private_bytes),
-            9 => out.push_str(identity.architecture()),
-            10 => push_priority_name(out, row.base_priority),
-            11 => {
+            5 => push_gpu(out, row),
+            6 => format::push_bytes_u64(out, row.memory),
+            7 => format::push_bytes_u64(out, row.working_set),
+            8 => format::push_bytes_u64(out, row.private_working_set),
+            9 => format::push_bytes_u64(out, row.private_bytes),
+            10 => out.push_str(identity.architecture()),
+            11 => push_priority_name(out, row.base_priority),
+            12 => {
                 if let Some(mask) = identity.affinity() {
                     let _ = write!(out, "0x{mask:X}");
                 }
             }
-            12 => out.push_str(identity.description()),
-            13 => out.push_str(identity.company()),
-            14 => out.push_str(identity.command_line()),
-            15 => out.push_str(identity.path().unwrap_or("")),
+            13 => out.push_str(identity.description()),
+            14 => out.push_str(identity.company()),
+            15 => out.push_str(identity.command_line()),
+            16 => out.push_str(identity.path().unwrap_or("")),
             _ => {}
         }
     }
@@ -105,16 +111,17 @@ impl GridModel for DetailsModel {
             2 => SortKey::Exact(row.status.as_str()),
             3 => SortKey::Text(identity.user().unwrap_or("")),
             4 => SortKey::Real(row.cpu_percent),
-            5 => SortKey::Number(row.memory),
-            6 => SortKey::Number(row.working_set),
-            7 => SortKey::Number(row.private_working_set),
-            8 => SortKey::Number(row.private_bytes),
-            9 => SortKey::Exact(identity.architecture()),
-            10 => SortKey::Number(row.base_priority.max(0) as u64),
-            11 => SortKey::Number(identity.affinity().unwrap_or(0)),
-            12 => SortKey::Text(identity.description()),
-            13 => SortKey::Text(identity.company()),
-            14 => SortKey::Text(identity.command_line()),
+            5 => SortKey::Real(row.gpu_percent.unwrap_or(0.0)),
+            6 => SortKey::Number(row.memory),
+            7 => SortKey::Number(row.working_set),
+            8 => SortKey::Number(row.private_working_set),
+            9 => SortKey::Number(row.private_bytes),
+            10 => SortKey::Exact(identity.architecture()),
+            11 => SortKey::Number(row.base_priority.max(0) as u64),
+            12 => SortKey::Number(identity.affinity().unwrap_or(0)),
+            13 => SortKey::Text(identity.description()),
+            14 => SortKey::Text(identity.company()),
+            15 => SortKey::Text(identity.command_line()),
             _ => SortKey::Text(identity.path().unwrap_or("")),
         }
     }
@@ -201,50 +208,6 @@ impl DetailsPage {
         move_window(parts.grid.table.hwnd(), 0, toolbar_height, bounds.right, bounds.bottom - toolbar_height);
     }
 
-    fn end_selected(&self) {
-        let Some(grid) = self.grid() else {
-            return;
-        };
-        let (rows, selected) = grid.selection();
-        if selected.is_empty() {
-            return;
-        }
-
-        let hwnd = self.hwnd.get();
-        let has_critical = selected.iter().any(|index| is_critical(rows[*index].name()));
-        let confirm = app().settings.borrow().confirm_before_end_process;
-        if confirm || has_critical {
-            let target = if let [index] = selected[..] { format!("{} ({})", rows[index].name(), rows[index].pid) } else { format!("{} processes", selected.len()) };
-            if message_box(hwnd, &format!("End {target}?"), "End process", MB_YESNO | MB_ICONWARNING) != IDYES {
-                return;
-            }
-        }
-
-        for index in selected {
-            if !actions::end_process(&rows[index]) {
-                message_box(hwnd, &format!("Could not end {}. Access may be denied.", rows[index].name()), "End process", MB_OK | MB_ICONERROR);
-            }
-        }
-        app().window().request_refresh();
-    }
-
-    fn end_selected_tree(&self) {
-        let Some((rows, index)) = self.grid().and_then(Grid::first_selected) else {
-            return;
-        };
-        let hwnd = self.hwnd.get();
-        let row = &rows[index];
-        let question = format!("End {} ({}) and all processes it started?", row.name(), row.pid);
-        if message_box(hwnd, &question, "End process tree", MB_YESNO | MB_ICONWARNING) != IDYES {
-            return;
-        }
-        let failed = actions::end_process_tree(row, &rows);
-        if !failed.is_empty() {
-            message_box(hwnd, &format!("Could not end {} process(es). Access may be denied.", failed.len()), "End process tree", MB_OK | MB_ICONERROR);
-        }
-        app().window().request_refresh();
-    }
-
     fn set_priority(&self, name: &str) {
         let Some(grid) = self.grid() else {
             return;
@@ -274,25 +237,19 @@ impl DetailsPage {
         let row = &rows[index];
         if affinity::show(app().main_hwnd(), row.pid, row.create_time, row.name()) {
             // The sampler re-reads affinity every few seconds; show the new mask right away.
-            app().window().invalidate_affinity(row.pid);
-        }
-    }
-
-    fn with_selected(&self, title: &str, action: impl FnOnce(&ProcRow) -> ftm_core::Result<()>) {
-        let Some((rows, index)) = self.grid().and_then(Grid::first_selected) else {
-            return;
-        };
-        if let Err(error) = action(&rows[index]) {
-            message_box(self.hwnd.get(), &error.message, title, MB_OK | MB_ICONERROR);
+            app().window().refresh_processes([row.pid]);
         }
     }
 
     fn command(&self, id: i32) {
+        let (hwnd, Some(grid)) = (self.hwnd.get(), self.grid()) else {
+            return;
+        };
         match id {
-            ID_END => self.end_selected(),
-            ID_OPEN_LOCATION => self.with_selected("Open location", |row| row.identity.path().map_or(Ok(()), shell::open_file_location)),
-            ID_PROPERTIES => self.with_selected("Properties", |row| row.identity.path().map_or(Ok(()), shell::show_properties)),
-            ID_SEARCH_ONLINE => self.with_selected("Search online", |row| shell::search_online(row.name())),
+            ID_END => end_selected(hwnd, grid, "End process"),
+            ID_OPEN_LOCATION => with_selected(hwnd, grid, "Open location", |row| row.identity.path().map_or(Ok(()), shell::open_file_location)),
+            ID_PROPERTIES => with_selected(hwnd, grid, "Properties", |row| row.identity.path().map_or(Ok(()), shell::show_properties)),
+            ID_SEARCH_ONLINE => with_selected(hwnd, grid, "Search online", |row| shell::search_online(row.name())),
             ID_SET_PRIORITY => {
                 if let Some(parts) = self.parts.get() {
                     let index = send(parts.priority, CB_GETCURSEL, 0, 0);
@@ -311,18 +268,24 @@ impl DetailsPage {
             return;
         };
         let selected = grid.first_selected();
-        let has_selection = selected.is_some();
-        let has_path = selected.as_ref().is_some_and(|(rows, index)| rows[*index].identity.path().is_some_and(|path| !path.is_empty()));
+        let row = selected.as_ref().map(|(rows, index)| &rows[*index]);
+        let has_selection = row.is_some();
+        let has_path = row.is_some_and(|row| row.identity.path().is_some_and(|path| !path.is_empty()));
+        let mut current = String::new();
+        if let Some(row) = row {
+            push_priority_name(&mut current, row.base_priority);
+        }
         let priorities = Menu::new();
         for (index, name) in PRIORITY_NAMES.iter().enumerate() {
-            priorities.item(MENU_PRIORITY_BASE + index as u32, name, true);
+            priorities.check(MENU_PRIORITY_BASE + index as u32, name, *name == current, true);
         }
         let menu = Menu::new();
         menu.item(MENU_END, "End process", has_selection)
             .item(MENU_END_TREE, "End process tree", has_selection)
             .submenu("Set priority", priorities, has_selection)
             .item(MENU_AFFINITY, "Set affinity", has_selection);
-        let path = selected.as_ref().and_then(|(rows, index)| rows[*index].identity.path());
+        add_efficiency_item(&menu, MENU_EFFICIENCY, row);
+        let path = row.filter(|row| row.identity.is_accessible()).and_then(|row| row.identity.path());
         cores::add_menu_item(&menu, MENU_CORES, path);
         menu.separator()
             .item(MENU_OPEN_LOCATION, "Open file location", has_path)
@@ -331,9 +294,10 @@ impl DetailsPage {
         let table = grid.table.hwnd();
         let (x, y) = context_position(table, x, y, &win::client_rect(table));
         match menu.track(self.hwnd.get(), x, y) {
-            MENU_END => self.end_selected(),
-            MENU_END_TREE => self.end_selected_tree(),
+            MENU_END => self.command(ID_END),
+            MENU_END_TREE => end_selected_tree(self.hwnd.get(), grid),
             MENU_AFFINITY => self.set_affinity(),
+            MENU_EFFICIENCY => toggle_efficiency(self.hwnd.get(), grid),
             MENU_CORES => cores::toggle_program(app().main_hwnd(), path.unwrap_or("")),
             MENU_OPEN_LOCATION => self.command(ID_OPEN_LOCATION),
             MENU_PROPERTIES => self.command(ID_PROPERTIES),
@@ -375,7 +339,7 @@ impl WindowProc for DetailsPage {
             WM_NOTIFY => match parts.grid.notify(lparam) {
                 GridEvent::Handled(result) => Some(result),
                 GridEvent::DeletePressed => {
-                    self.end_selected();
+                    self.command(ID_END);
                     Some(0)
                 }
                 GridEvent::NotMine => None,
@@ -422,6 +386,11 @@ impl Page for DetailsPage {
             _ => return,
         }
         self.try_pending_focus();
+        if change == Change::Processes {
+            // Not in the newest list: it has ended. Waiting on would select the next process to get
+            // its PID, whenever that is and whatever the user is doing then.
+            self.pending_focus.set(None);
+        }
     }
 
     fn refresh(&self) {

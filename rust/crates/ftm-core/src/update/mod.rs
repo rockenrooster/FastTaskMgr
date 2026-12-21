@@ -23,7 +23,7 @@ use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -47,6 +47,8 @@ const DOWNLOAD_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// A check that has not answered by now is given up, so another one can be started (a server
 /// that sends its headers byte by byte is not caught by any WinHTTP timeout).
 const CHECK_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// Updates are looked for once a day. In seconds.
+const CHECK_INTERVAL: u64 = 24 * 3600;
 
 /// The key release manifests are signed with. The private half exists only in CI.
 pub const PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----
@@ -430,7 +432,18 @@ struct State {
     checking: Option<Instant>,
     downloading: bool,
     download_progress: f64,
-    last_result: Option<Arc<UpdateCheckResult>>,
+    /// With the Unix time it is from.
+    last_check: Option<(u64, Arc<UpdateCheckResult>)>,
+}
+
+pub fn unix_time() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Whether a check that finished at `last` (Unix time) is a day old. One in the future was made
+/// before the clock was set back.
+pub fn is_check_due(last: u64, now: u64) -> bool {
+    now.checked_sub(last).is_none_or(|seconds| seconds >= CHECK_INTERVAL)
 }
 
 type StatusCallback = Box<dyn Fn() + Send + Sync>;
@@ -460,7 +473,17 @@ impl UpdateService {
     }
 
     pub fn last_result(&self) -> Option<Arc<UpdateCheckResult>> {
-        self.state.lock().ok().and_then(|state| state.last_result.clone())
+        self.last_check().map(|(_, result)| result)
+    }
+
+    /// The last result, with the Unix time it is from.
+    pub fn last_check(&self) -> Option<(u64, Arc<UpdateCheckResult>)> {
+        self.state.lock().ok().and_then(|state| state.last_check.clone())
+    }
+
+    /// Whether what is known about updates is nothing, a failure, or a day old.
+    pub fn is_outdated(&self) -> bool {
+        self.last_check().is_none_or(|(at, result)| result.latest_version.is_none() || is_check_due(at, unix_time()))
     }
 
     pub fn is_checking(&self) -> bool {
@@ -519,7 +542,7 @@ impl UpdateService {
             // Not when this one was given up and another check has taken over.
             if state.checking == mine {
                 state.checking = None;
-                state.last_result = Some(Arc::clone(&result));
+                state.last_check = Some((unix_time(), Arc::clone(&result)));
             }
         });
         Some(result)
@@ -683,6 +706,26 @@ mod tests {
     const MANIFEST_URL: &str = "https://example.invalid/manifest.json";
     const SIGNATURE_URL: &str = "https://example.invalid/manifest.sig";
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn updates_are_looked_for_once_a_day_and_after_a_failure() {
+        let now = 1_800_000_000;
+        assert!(is_check_due(0, now), "never");
+        assert!(!is_check_due(now, now) && !is_check_due(now - CHECK_INTERVAL + 1, now));
+        assert!(is_check_due(now - CHECK_INTERVAL, now));
+        assert!(is_check_due(now + 60, now), "the clock was set back");
+
+        let service = UpdateService::new(Version::default());
+        assert!(service.is_outdated(), "nothing is known");
+        let finish = |at: u64, result: UpdateCheckResult| service.update_state(|state| state.last_check = Some((at, Arc::new(result))));
+        let found = || UpdateCheckResult { latest_version: Some(Version::default()), ..UpdateCheckResult::not_found(Version::default()) };
+        finish(unix_time(), UpdateCheckResult::error(Version::default(), "offline".into()));
+        assert!(service.is_outdated(), "a failure says nothing");
+        finish(unix_time(), found());
+        assert!(!service.is_outdated());
+        finish(unix_time() - CHECK_INTERVAL, found());
+        assert!(service.is_outdated(), "from yesterday");
+    }
 
     type Response = (String, (u32, Vec<u8>));
 

@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A fast, lightweight Task Manager for Windows 10 and 11.</b><br>
-  One small program (under 1 MB) written in Rust on plain Win32. Nothing else to install.
+  One small program (about 1 MB) written in Rust on plain Win32. Nothing else to install.
 </p>
 
 <p align="center">
@@ -38,11 +38,12 @@ app to run as administrator). Uninstalling hands the shortcut back to Windows.
 
 ## Features
 
-- **Processes:** search, sorting, CPU, memory and disk I/O columns; end task, end process tree, go to details.
+- **Processes:** search, sorting, CPU, memory, disk I/O and GPU columns; run new task, end task, end process tree, switch
+  to, efficiency mode, go to details.
 - **Performance:** CPU, memory, disk, network and GPU graphs, with the live CPU clock, GPU and SSD temperatures and SSD
   remaining life. Data is there from the first second.
-- **Details:** user, working set, private working set, private bytes, architecture, description, company, command
-  line, priority and affinity; set priority, set affinity, end process tree.
+- **Details:** user, GPU, working set, private working set, private bytes, architecture, description, company, command
+  line, priority and affinity; set priority, set affinity, efficiency mode, end process tree.
 - **Users:** processes, CPU and memory per signed-in user; disconnect and sign off.
 - **Services:** start, stop and restart, with the group column and go to details.
 - **Startup apps:** registry and Startup folder entries, and Store apps.
@@ -102,7 +103,7 @@ take once a second.
 The target is Windows 11 Task Manager; some parts are not there yet:
 
 - Windows Task Manager's exact grouping of processes.
-- Per-process GPU and network usage, startup impact, dump files and wait-chain analysis.
+- Per-process network usage, startup impact, dump files and wait-chain analysis.
 - Some process and service actions need administrator rights; "access denied" is expected for protected or elevated
   targets.
 - The Performance page is painted by the app, so screen readers do not see its figures; every other page uses standard

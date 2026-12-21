@@ -1,6 +1,7 @@
 //! Thin, safe wrappers over the Win32 calls the data layer shares. Raw FFI stays in this
 //! module tree and in the files that own a specific API (PDH, D3DKMT, WinHTTP, CNG).
 
+pub mod device_paths;
 pub mod pdh;
 pub mod perflib;
 pub mod privilege;
@@ -8,6 +9,7 @@ pub mod registry;
 pub mod shell;
 pub mod tasks;
 pub mod version;
+pub mod window;
 
 use std::cmp::Ordering;
 use std::ptr::null;

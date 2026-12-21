@@ -8,9 +8,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, MB_ICONERROR, MB_OK
 
 use ftm_core::format;
 use ftm_core::services::{self, ServiceRow};
+use ftm_core::settings::UpdateSpeed;
 use ftm_core::win::shell;
 
-use super::{Grid, GridEvent, GridModel, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page};
+use super::{Change, Grid, GridEvent, GridModel, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page};
 use crate::app::{SERVICE_ACTIONS, app, run_task};
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
@@ -25,6 +26,9 @@ const ID_SEARCH_ONLINE: i32 = 105;
 const ID_REFRESH: i32 = 106;
 const ID_TABLE: i32 = 200;
 const TIMER_PENDING: usize = 1;
+const TIMER_REFRESH: usize = 2;
+/// How often the list is read again while it is on screen.
+const REFRESH_MS: u32 = 5000;
 
 const MENU_START: u32 = 1;
 const MENU_STOP: u32 = 2;
@@ -90,6 +94,8 @@ pub struct ServicesPage {
     parts: OnceCell<Parts>,
     loading: Cell<bool>,
     reload: Cell<bool>,
+    active: Cell<bool>,
+    suspended: Cell<bool>,
 }
 
 impl ServicesPage {
@@ -100,6 +106,8 @@ impl ServicesPage {
             parts: OnceCell::new(),
             loading: Cell::new(false),
             reload: Cell::new(false),
+            active: Cell::new(false),
+            suspended: Cell::new(false),
         });
         let hwnd = win::create(PANEL_CLASS, "", WS_CHILD | WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, rect(0, 0, 0, 0), parent, page.clone());
         page.hwnd.set(hwnd);
@@ -123,6 +131,16 @@ impl ServicesPage {
         self.parts.get().map(|parts| &parts.grid)
     }
 
+    /// Keeps the list current while somebody can see it.
+    fn update_timer(&self) {
+        let hwnd = self.hwnd.get();
+        if self.active.get() && !self.suspended.get() && app().settings.borrow().update_speed != UpdateSpeed::Paused {
+            unsafe { SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None) };
+        } else {
+            unsafe { KillTimer(hwnd, TIMER_REFRESH) };
+        }
+    }
+
     /// Lists the services on a worker thread. A request while one is running is queued, so
     /// the result of an action is never missed.
     fn load(&self) {
@@ -144,7 +162,7 @@ impl ServicesPage {
                     unsafe { SetTimer(page.hwnd.get(), TIMER_PENDING, 1000, None) };
                 }
                 if let Some(grid) = page.grid() {
-                    grid.set_rows(Rc::new(rows));
+                    crate::dev::time("services_list", || grid.set_rows(Rc::new(rows)));
                 }
                 if page.reload.replace(false) {
                     page.load();
@@ -215,11 +233,12 @@ impl ServicesPage {
         };
         let selected = grid.first_selected();
         let has_selection = selected.is_some();
-        let pid = selected.as_ref().map_or(0, |(rows, index)| rows[*index].pid);
+        let (status, pid) = selected.as_ref().map_or(("", 0), |(rows, index)| (rows[*index].status, rows[*index].pid));
+        let is_running = matches!(status, "Running" | "Paused");
         let menu = Menu::new();
-        menu.item(MENU_START, "Start", has_selection)
-            .item(MENU_STOP, "Stop", has_selection)
-            .item(MENU_RESTART, "Restart", has_selection)
+        menu.item(MENU_START, "Start", status == "Stopped")
+            .item(MENU_STOP, "Stop", is_running)
+            .item(MENU_RESTART, "Restart", is_running)
             .separator()
             .item(MENU_DETAILS, "Go to details", pid > 0)
             .item(MENU_SEARCH_ONLINE, "Search online", has_selection);
@@ -258,6 +277,12 @@ impl WindowProc for ServicesPage {
                 self.load();
                 Some(0)
             }
+            WM_TIMER if wparam == TIMER_REFRESH => {
+                if !self.loading.get() {
+                    self.load();
+                }
+                Some(0)
+            }
             WM_NOTIFY => match parts.grid.notify(lparam) {
                 GridEvent::Handled(result) => Some(result),
                 GridEvent::DeletePressed | GridEvent::NotMine => None,
@@ -287,7 +312,30 @@ impl Page for ServicesPage {
     }
 
     fn activate(&self) {
+        self.active.set(true);
         self.load();
+        self.update_timer();
+    }
+
+    fn deactivate(&self) {
+        self.active.set(false);
+        self.update_timer();
+    }
+
+    fn set_suspended(&self, suspended: bool) {
+        self.suspended.set(suspended);
+        if self.active.get() {
+            if !suspended {
+                self.load();
+            }
+            self.update_timer();
+        }
+    }
+
+    fn changed(&self, change: Change) {
+        if change == Change::Settings {
+            self.update_timer();
+        }
     }
 
     fn refresh(&self) {

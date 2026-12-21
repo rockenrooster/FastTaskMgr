@@ -1,14 +1,15 @@
 //! GPU utilization, memory and temperature. Needs no elevation and no vendor library.
 //!
-//! * Utilization comes from the "GPU Engine" counter set (per-process running time of every
-//!   engine), read in one PerfLib call. Asking the graphics kernel engine by engine works
-//!   too and is kept as the fallback, but each of those queries reaches into the display
-//!   driver and measured about half a millisecond apiece on an AMD card.
+//! * Utilization, also of each process, comes from the "GPU Engine" counter set (per-process
+//!   running time of every engine), read in one PerfLib call. Asking the graphics kernel engine
+//!   by engine works too and is kept as the fallback, but each of those queries reaches into the
+//!   display driver and measured about half a millisecond apiece on an AMD card.
 //! * Memory comes from the graphics kernel's segment statistics, which are cheap.
 //! * Temperature comes from the adapter performance data, the source Task Manager uses.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::Graphics::Direct3D::{
@@ -60,13 +61,22 @@ impl EngineTotals {
     /// `instance` is a counter instance name such as
     /// `pid_1234_luid_0x0_0x1A2B_phys_0_eng_0_engtype_3D`.
     pub fn add(&mut self, instance: &[u16], percent: f64) {
-        self.instance_count += 1;
+        let engine_type = self.type_index(instance);
+        self.add_to(engine_type, percent);
+    }
+
+    /// Which of the sums an instance belongs to. It stays the same from one collection to the next.
+    fn type_index(&mut self, instance: &[u16]) -> usize {
         let engine_type = engine_type_of(instance);
-        let percent = percent.max(0.0);
-        match self.by_type.iter_mut().find(|(known, _)| known.as_slice() == engine_type) {
-            Some((_, sum)) => *sum += percent,
-            None => self.by_type.push((engine_type.to_vec(), percent)),
-        }
+        self.by_type.iter().position(|(known, _)| known.as_slice() == engine_type).unwrap_or_else(|| {
+            self.by_type.push((engine_type.to_vec(), 0.0));
+            self.by_type.len() - 1
+        })
+    }
+
+    fn add_to(&mut self, type_index: usize, percent: f64) {
+        self.instance_count += 1;
+        self.by_type[type_index].1 += percent.max(0.0);
     }
 
     pub fn busiest(&self) -> f64 {
@@ -80,6 +90,13 @@ fn engine_type_of(instance: &[u16]) -> &[u16] {
         Some(start) => &instance[start + MARKER.len()..],
         None => instance,
     }
+}
+
+/// The process an instance is about; 0 when the name does not say.
+fn pid_of(instance: &[u16]) -> u32 {
+    const START: [u16; 4] = [b'p' as u16, b'i' as u16, b'd' as u16, b'_' as u16];
+    let digits = instance.strip_prefix(&START).unwrap_or(&[]).iter().map_while(|unit| char::from_u32(*unit as u32)?.to_digit(10));
+    digits.fold(0, |pid, digit| pid.wrapping_mul(10).wrapping_add(digit))
 }
 
 /// Busiest engine type of a set of (instance name, percent) samples.
@@ -96,23 +113,54 @@ pub fn busiest_engine_percent<'a>(samples: impl IntoIterator<Item = (&'a str, f6
 /// every engine on behalf of every process.
 struct EngineCounters {
     query: PerfQuery,
-    // Running time at the previous collection, by a hash of the instance name, with the
-    // collection it was seen in. Per-instance deltas matter: summing raw times first would
+    // By a hash of the instance name. Per-instance deltas matter: summing raw times first would
     // drop to zero for a tick whenever any GPU-using process exits.
-    last: HashMap<u64, (u64, u64)>,
+    last: HashMap<u64, Instance, BuildHasherDefault<Hashed>>,
     last_time: i64,
     generation: u64,
     totals: EngineTotals,
+    /// The processes that used the GPU since the previous collection, each with the utilization
+    /// of the engine it used most, which is what Task Manager shows for a process.
+    processes: Vec<(u32, f64)>,
+}
+
+/// One engine's work for one process. There are hundreds and their names are long, so what a name
+/// says is only read when it first appears.
+struct Instance {
+    pid: u32,
+    /// Index into the totals.
+    engine_type: usize,
+    running_time: u64,
+    /// The last collection that had it.
+    seen: u64,
+}
+
+/// For keys that are hashes already.
+#[derive(Default)]
+struct Hashed(u64);
+
+impl Hasher for Hashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys");
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
 }
 
 impl EngineCounters {
     fn open() -> Option<Self> {
-        Some(Self { query: PerfQuery::open(&GPU_ENGINE_RUNNING_TIME)?, last: HashMap::new(), last_time: 0, generation: 0, totals: EngineTotals::default() })
+        Some(Self { query: PerfQuery::open(&GPU_ENGINE_RUNNING_TIME)?, last: HashMap::default(), last_time: 0, generation: 0, totals: EngineTotals::default(), processes: Vec::new() })
     }
 
     /// (busiest engine type percent, engine instance count)
     fn sample(&mut self) -> Option<(f64, u32)> {
-        let Self { query, last, last_time, generation, totals } = self;
+        let Self { query, last, last_time, generation, totals, processes } = self;
         let collection = query.collect()?;
         let elapsed = if *last_time == 0 { 0.0 } else { (collection.time_100ns - *last_time) as f64 };
         *last_time = collection.time_100ns;
@@ -120,26 +168,35 @@ impl EngineCounters {
         let current = *generation;
 
         totals.clear();
+        processes.clear();
         collection.for_each(|name, running_time| {
-            let entry = last.entry(fnv1a(name)).or_insert((running_time, 0));
-            let percent = if elapsed > 0.0 && entry.1 + 1 == current { running_time.saturating_sub(entry.0) as f64 / elapsed * 100.0 } else { 0.0 };
-            *entry = (running_time, current);
-            totals.add(name, percent);
+            let instance = last.entry(hash_of(name)).or_insert_with(|| Instance { pid: pid_of(name), engine_type: totals.type_index(name), running_time, seen: 0 });
+            let percent = if elapsed > 0.0 && instance.seen + 1 == current { running_time.saturating_sub(instance.running_time) as f64 / elapsed * 100.0 } else { 0.0 };
+            (instance.running_time, instance.seen) = (running_time, current);
+            totals.add_to(instance.engine_type, percent);
+            if percent > 0.0 {
+                let percent = percent.min(100.0);
+                match processes.iter_mut().find(|(pid, _)| *pid == instance.pid) {
+                    Some((_, busiest)) => *busiest = busiest.max(percent),
+                    None => processes.push((instance.pid, percent)),
+                }
+            }
         });
 
         if last.len() > totals.instance_count as usize {
-            last.retain(|_, entry| entry.1 == current);
+            last.retain(|_, instance| instance.seen == current);
         }
         Some((totals.busiest(), totals.instance_count))
     }
 }
 
-fn fnv1a(text: &[u16]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for unit in text {
-        hash = (hash ^ *unit as u64).wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+/// Four characters at a time: this runs over some 30 KB of names in every sample.
+fn hash_of(name: &[u16]) -> u64 {
+    let hash = name.chunks(4).fold(name.len() as u64, |hash, units| {
+        let word = units.iter().fold(0, |word, unit| word << 16 | *unit as u64);
+        (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
+    });
+    hash ^ hash >> 32
 }
 
 enum EngineSource {
@@ -212,6 +269,15 @@ impl GpuSampler {
         }
 
         (reading.engine_count > 0).then_some(reading)
+    }
+
+    /// The processes that used the GPU before the last sample, with the utilization of the engine
+    /// each used most. `None` when Windows does not tell.
+    pub fn processes(&self) -> Option<&[(u32, f64)]> {
+        match &self.engines {
+            EngineSource::Counters(counters) => Some(&counters.processes),
+            _ => None,
+        }
     }
 
     /// (dedicated, shared) bytes in use, for the adapters the last sample found.
@@ -479,6 +545,28 @@ mod tests {
     }
 
     #[test]
+    fn instance_names_say_which_process_and_engine_they_are_about() {
+        let wide = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(pid_of(&wide("pid_1234_luid_0x0_0x1A2B_phys_0_eng_0_engtype_3D")), 1234);
+        assert_eq!((pid_of(&wide("pid_4")), pid_of(&wide("luid_0x0")), pid_of(&[])), (4, 0, 0));
+        // Every character counts, wherever it is.
+        let names: Vec<String> = (0..4000).map(|index| format!("pid_{index}_luid_0x0_0x{:X}_phys_0_eng_{}_engtype_3D", index % 7, index % 33)).collect();
+        let hashes: std::collections::HashSet<u64> = names.iter().map(|name| hash_of(&wide(name))).collect();
+        assert_eq!(hashes.len(), names.len());
+        assert_ne!(hash_of(&wide("abcd")), hash_of(&wide("abcd\u{0}")));
+        let mut totals = EngineTotals::default();
+        let first = totals.type_index(&wide("pid_1_eng_0_engtype_3D"));
+        let other = totals.type_index(&wide("pid_1_eng_1_engtype_Copy"));
+        assert!(first != other && totals.type_index(&wide("pid_2_eng_4_engtype_3D")) == first);
+        // The sums start over with each collection, the places stay.
+        totals.add_to(other, 40.0);
+        totals.clear();
+        totals.add_to(first, 5.0);
+        assert_eq!((totals.busiest(), totals.instance_count), (5.0, 1));
+        assert_eq!(totals.type_index(&wide("pid_3_eng_1_engtype_Copy")), other);
+    }
+
+    #[test]
     fn live_gpu_reading_is_sane() {
         for mut sampler in [GpuSampler::new(), GpuSampler::with_kernel_engines()] {
             let first = sampler.sample();
@@ -490,6 +578,9 @@ mod tests {
                 assert!((0.0..=100.0).contains(&reading.busiest_percent));
                 let (dedicated, shared) = sampler.memory();
                 assert!(dedicated >= 0 && shared >= 0);
+                for (pid, percent) in sampler.processes().unwrap_or(&[]) {
+                    assert!(*percent > 0.0 && *percent <= 100.0, "{pid}: {percent}");
+                }
             }
         }
         if let Some(celsius) = query_temperature_celsius() {

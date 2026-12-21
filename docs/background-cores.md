@@ -98,7 +98,8 @@ belongs to the core with the lowest rank, here CPU 31.
    it lists the process. On the 5950X none was ever late, but on a busy 4-core PC one was. When the app closes or the
    feature is turned off there is no later pass, so it looks again right away, 40 ms apart, until it finds none twice.
 
-**One pass**, every 10 seconds. Children need no chasing, so it only looks for programs that started since the last one:
+**One pass**, every 10 seconds, or once a minute while nobody is at the PC: everything has all cores then, and coming back
+brings a pass within a second. Children need no chasing, so it only looks for programs that started since the last one:
 
 1. Read a process snapshot. Only processes with a name from the rules are opened, to look up their path.
 2. If a rule matches and the process has all cores, give it the current mask, along with everything it has started so

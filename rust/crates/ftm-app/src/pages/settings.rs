@@ -899,7 +899,7 @@ impl Page for SettingsPage {
         self.refresh_update_texts();
         let updates = &app().updates;
         // Not by itself in a development instance; see MainWindow::start.
-        if updates.last_result().is_none() && !updates.is_checking() && ftm_core::settings::dev_instance().is_none() {
+        if updates.is_outdated() && !updates.is_checking() && ftm_core::settings::dev_instance().is_none() {
             self.check_for_updates();
         }
     }

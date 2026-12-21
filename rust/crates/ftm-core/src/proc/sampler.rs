@@ -10,14 +10,17 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM};
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::Security::{GetLengthSid, GetTokenInformation, LookupAccountSidW, TOKEN_QUERY, TokenUser};
 use windows_sys::Win32::System::SystemInformation::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN};
 use windows_sys::Win32::System::Threading::{
-    GetActiveProcessorCount, GetProcessAffinityMask, IsWow64Process2, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetActiveProcessorCount, GetProcessAffinityMask, GetProcessInformation, IsWow64Process2, OpenProcessToken, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible};
 
 use super::snapshot::{RawProcess, Snapshot};
+use crate::win::device_paths::DevicePaths;
 use crate::win::version;
 use crate::win::{self, Handle, fold_case, from_wide, from_wide_nul, last_error, open_process};
 
@@ -25,9 +28,16 @@ const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
 const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
 const FILE_INFO_CACHE_LIMIT: usize = 2048;
 
-// Affinity rarely changes, so it is re-read every few seconds instead of opening every
-// process on every Details tick. Changes made through the affinity dialog invalidate it.
-const AFFINITY_REFRESH: Duration = Duration::from_secs(5);
+// Affinity and efficiency mode rarely change, so they are re-read every few seconds instead of
+// opening every process on every tick. Changes made in this app invalidate them.
+const REFRESH: Duration = Duration::from_secs(5);
+
+/// Windows counts a program as hung once its window has not answered for five seconds, so looking
+/// at every window on the desktop more often than this finds nothing sooner that matters.
+const HUNG_REFRESH: Duration = Duration::from_millis(1500);
+
+/// The base priority of idle-priority processes, which those in efficiency mode are.
+const IDLE_BASE_PRIORITY: i32 = 4;
 
 // The kernel's CPU times advance in steps of 15.6 ms, so over a short window one step reads as
 // a spike. A refresh this soon after the last measurement keeps the rates it had.
@@ -36,6 +46,9 @@ const MIN_RATE_SECONDS: f64 = 0.25;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProcStatus {
     Running,
+    /// Running in efficiency mode, as Task Manager calls idle priority with the processor told to
+    /// save power.
+    Efficiency,
     Suspended,
     NotResponding,
 }
@@ -44,6 +57,7 @@ impl ProcStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             ProcStatus::Running => "Running",
+            ProcStatus::Efficiency => "Efficiency mode",
             ProcStatus::Suspended => "Suspended",
             ProcStatus::NotResponding => "Not responding",
         }
@@ -76,6 +90,8 @@ pub struct ProcIdentity {
     /// `name` folded for case-insensitive sorting and searching.
     pub name_key: String,
     path: OnceLock<Option<String>>,
+    /// Windows let this app open the process to look up its path.
+    opened: AtomicBool,
     details: OnceLock<ProcDetails>,
     user: OnceLock<Option<String>>,
     file_info: OnceLock<Arc<FileInfo>>,
@@ -92,6 +108,7 @@ impl ProcIdentity {
             name_key: fold_case(&name),
             name,
             path: OnceLock::new(),
+            opened: AtomicBool::new(false),
             details: OnceLock::new(),
             user: OnceLock::new(),
             file_info: OnceLock::new(),
@@ -100,9 +117,21 @@ impl ProcIdentity {
         }
     }
 
-    /// Full image path; `None` until resolved or when the process cannot be opened.
+    #[cfg(test)]
+    pub(super) fn named(name: &str) -> Self {
+        let name: Vec<u16> = name.encode_utf16().collect();
+        Self::new(&RawProcess { name: &name, ..RawProcess::default() })
+    }
+
+    /// Full image path; `None` until resolved, and for the few processes without a program file.
     pub fn path(&self) -> Option<&str> {
         self.path.get().and_then(|path| path.as_deref())
+    }
+
+    /// Whether this app may do more with the process than list it. Without administrator rights,
+    /// it may not with services and programs that have them.
+    pub fn is_accessible(&self) -> bool {
+        self.opened.load(Ordering::Relaxed)
     }
 
     pub fn path_resolved(&self) -> bool {
@@ -169,6 +198,9 @@ pub struct ProcRow {
     pub cpu_percent: f64,
     /// Read plus write bytes per second.
     pub disk_bytes_per_second: f64,
+    /// Utilization of the GPU engine it uses most. Performance samples have it, not the process
+    /// snapshot, so whoever has both fills it in; `None` when it is not known.
+    pub gpu_percent: Option<f64>,
     pub status: ProcStatus,
     pub base_priority: i32,
     pub create_time: i64,
@@ -215,7 +247,25 @@ struct Entry {
     /// Generation of the last sample that contained this process.
     seen: u64,
     affinity_due: Option<Instant>,
+    efficient: bool,
+    efficiency_due: Option<Instant>,
     facts_requested: bool,
+}
+
+impl Entry {
+    /// Whether an idle-priority process is in efficiency mode.
+    fn is_efficient(&mut self, now: Instant) -> bool {
+        if self.efficiency_due.is_none_or(|due| now >= due) {
+            self.efficient = query_efficiency(&open_process(PROCESS_QUERY_LIMITED_INFORMATION, self.identity.pid)).unwrap_or(false);
+            self.efficiency_due = Some(next_refresh(now, self.identity.pid));
+        }
+        self.efficient
+    }
+}
+
+/// Staggered by PID, so that the re-reads do not all land on the same tick.
+fn next_refresh(now: Instant, pid: u32) -> Instant {
+    now + REFRESH + REFRESH / 64 * (pid % 64)
 }
 
 /// Reads the facts that can block: account names (a domain controller may have to answer) and
@@ -237,7 +287,9 @@ pub struct ProcessSampler {
     /// caller through [`ProcessSampler::take_unread`].
     unread: Vec<Arc<ProcIdentity>>,
     reader: Option<FactReader>,
+    devices: DevicePaths,
     hung: Vec<u32>,
+    hung_due: Option<Instant>,
     generation: u64,
     last_measured: Option<Instant>,
     processor_count: u32,
@@ -256,7 +308,9 @@ impl ProcessSampler {
             entries: HashMap::with_capacity(512),
             unread: Vec::new(),
             reader: Some(FactReader::default()),
+            devices: DevicePaths::default(),
             hung: Vec::new(),
+            hung_due: None,
             generation: 0,
             last_measured: None,
             processor_count: logical_processor_count(),
@@ -291,7 +345,10 @@ impl ProcessSampler {
             return false;
         }
 
-        query_hung_processes(&mut self.hung);
+        if self.hung_due.is_none_or(|due| now >= due) {
+            query_hung_processes(&mut self.hung);
+            self.hung_due = Some(now + HUNG_REFRESH);
+        }
         let first = self.last_measured.is_none();
         let elapsed = self.last_measured.map_or(0.0, |last| (now - last).as_secs_f64());
         let measure = first || elapsed >= MIN_RATE_SECONDS;
@@ -304,7 +361,7 @@ impl ProcessSampler {
         self.generation += 1;
         let generation = self.generation;
 
-        let Self { snapshot, entries, unread, hung, .. } = self;
+        let Self { snapshot, entries, unread, devices, hung, .. } = self;
         for raw in snapshot.processes() {
             let entry = entries.entry((raw.pid, raw.create_time)).or_insert_with(|| Entry {
                 identity: Arc::new(ProcIdentity::new(&raw)),
@@ -316,6 +373,8 @@ impl ProcessSampler {
                 disk_bytes_per_second: 0.0,
                 seen: 0,
                 affinity_due: None,
+                efficient: false,
+                efficiency_due: None,
                 facts_requested: false,
             });
 
@@ -330,13 +389,15 @@ impl ProcessSampler {
             entry.seen = generation;
 
             if options.resolve {
-                resolve(entry, options.details, now, unread);
+                resolve(entry, options.details, now, unread, devices);
             }
 
             let status = if raw.suspended {
                 ProcStatus::Suspended
             } else if hung.contains(&raw.pid) {
                 ProcStatus::NotResponding
+            } else if options.resolve && raw.base_priority == IDLE_BASE_PRIORITY && entry.is_efficient(now) {
+                ProcStatus::Efficiency
             } else {
                 ProcStatus::Running
             };
@@ -354,6 +415,7 @@ impl ProcessSampler {
                 private_bytes: raw.private_bytes,
                 cpu_percent: entry.cpu_percent,
                 disk_bytes_per_second: entry.disk_bytes_per_second,
+                gpu_percent: None,
                 status,
                 base_priority: raw.base_priority,
                 create_time: raw.create_time,
@@ -379,15 +441,17 @@ impl ProcessSampler {
         let now = Instant::now();
         let mut changed = false;
         for entry in self.entries.values_mut() {
-            changed |= resolve(entry, details, now, &mut self.unread);
+            changed |= resolve(entry, details, now, &mut self.unread, &mut self.devices);
         }
         self.read_facts() | changed
     }
 
-    /// Makes the next detailed sample re-read the processor affinity of `pid`.
-    pub fn invalidate_affinity(&mut self, pid: u32) {
+    /// Makes the next sample re-read what this app has just changed about `pid`: its processor
+    /// affinity or efficiency mode.
+    pub fn invalidate(&mut self, pid: u32) {
         for entry in self.entries.values_mut().filter(|entry| entry.identity.pid == pid) {
             entry.affinity_due = None;
+            entry.efficiency_due = None;
         }
     }
 
@@ -402,7 +466,7 @@ impl ProcessSampler {
 }
 
 /// Fills the lazy identity fields that are due. Returns true when anything changed.
-fn resolve(entry: &mut Entry, details: bool, now: Instant, unread: &mut Vec<Arc<ProcIdentity>>) -> bool {
+fn resolve(entry: &mut Entry, details: bool, now: Instant, unread: &mut Vec<Arc<ProcIdentity>>, devices: &mut DevicePaths) -> bool {
     let identity = &entry.identity;
     let need_path = identity.path.get().is_none();
     let need_details = details && identity.details.get().is_none();
@@ -423,7 +487,9 @@ fn resolve(entry: &mut Entry, details: bool, now: Instant, unread: &mut Vec<Arc<
     if need_path || need_details || affinity_due {
         let process = open_process(PROCESS_QUERY_LIMITED_INFORMATION, identity.pid);
         if need_path {
-            changed |= identity.path.set(query_image_path(&process)).is_ok();
+            identity.opened.store(process.is_valid(), Ordering::Relaxed);
+            let path = if process.is_valid() { query_image_path(&process) } else { devices.program_of(identity.pid) };
+            changed |= identity.path.set(path).is_ok();
         }
 
         if need_details {
@@ -443,8 +509,7 @@ fn resolve(entry: &mut Entry, details: bool, now: Instant, unread: &mut Vec<Arc<
             let mask_changed = identity.affinity.swap(mask, Ordering::Relaxed) != mask;
             let known_changed = identity.affinity_known.swap(known, Ordering::Relaxed) != known;
             changed |= mask_changed || known_changed;
-            // Staggered by PID so the re-reads do not all land on the same tick.
-            entry.affinity_due = Some(now + AFFINITY_REFRESH + AFFINITY_REFRESH / 64 * (identity.pid % 64));
+            entry.affinity_due = Some(next_refresh(now, identity.pid));
         }
     }
 
@@ -520,6 +585,13 @@ pub fn logical_processor_count() -> u32 {
     if count > 0 { count } else { std::thread::available_parallelism().map_or(1, |n| n.get() as u32) }
 }
 
+/// The session this app runs in: the one of the user in front of it.
+pub fn own_session_id() -> u32 {
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) };
+    session
+}
+
 fn native_architecture() -> &'static str {
     "x64"
 }
@@ -568,6 +640,17 @@ fn query_affinity(process: &Handle) -> Option<u64> {
     let mut process_mask = 0usize;
     let mut system_mask = 0usize;
     (process.is_valid() && unsafe { GetProcessAffinityMask(process.raw(), &mut process_mask, &mut system_mask) } != 0).then_some(process_mask as u64)
+}
+
+/// Whether the processor is to run the process in the way that saves the most power. `None` when
+/// Windows does not say: before Windows 11 22H2 this could be set, but not read.
+pub(super) fn query_efficiency(process: &Handle) -> Option<bool> {
+    if !process.is_valid() {
+        return Some(false);
+    }
+    let mut state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
+    let read = unsafe { GetProcessInformation(process.raw(), ProcessPowerThrottling, (&raw mut state).cast(), size_of_val(&state) as u32) } != 0;
+    read.then_some(state.ControlMask & state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0)
 }
 
 fn query_command_line(process: &Handle) -> Option<String> {

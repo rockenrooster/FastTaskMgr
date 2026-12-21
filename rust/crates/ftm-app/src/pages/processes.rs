@@ -4,16 +4,14 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, WM_COMMAND, WM_CONTEXTMENU, WM_NOTIFY, WM_SIZE, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, WM_COMMAND, WM_CONTEXTMENU, WM_NOTIFY, WM_SIZE, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT};
 
 use ftm_core::format;
-use ftm_core::proc::actions::{self, is_critical};
-use ftm_core::proc::{ProcRow, SampleOptions};
+use ftm_core::proc::{ProcRow, SampleOptions, actions};
 use ftm_core::win::shell;
 
-use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page, number_contains, process_key};
+use super::process_actions::{add_efficiency_item, add_switch_item, end_selected, end_selected_tree, switch_to, toggle_efficiency, with_selected};
+use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page, number_contains, process_key, push_gpu};
 use crate::app::app;
 use crate::cores;
 use crate::ui::button::{self, ButtonKind};
@@ -27,7 +25,10 @@ const ID_OPEN_LOCATION: i32 = 103;
 const ID_PROPERTIES: i32 = 104;
 const ID_SEARCH_ONLINE: i32 = 105;
 const ID_REFRESH: i32 = 106;
+const ID_RUN: i32 = 107;
 const ID_TABLE: i32 = 200;
+
+const END: &str = "End task";
 
 const MENU_END: u32 = 1;
 const MENU_END_TREE: u32 = 2;
@@ -37,13 +38,16 @@ const MENU_OPEN_LOCATION: u32 = 5;
 const MENU_PROPERTIES: u32 = 6;
 const MENU_SEARCH_ONLINE: u32 = 7;
 const MENU_CORES: u32 = 8;
+const MENU_SWITCH: u32 = 9;
+const MENU_EFFICIENCY: u32 = 10;
 
-static COLUMNS: [Column; 9] = [
+static COLUMNS: [Column; 10] = [
     column("Name", 180),
     column("Status", 120),
     column_desc("CPU", 78),
     column_desc("Memory", 105),
     column_desc("Disk", 96),
+    column_desc("GPU", 72),
     column("PID", 72),
     column_desc("Threads", 78),
     column_desc("Handles", 82),
@@ -66,10 +70,11 @@ impl GridModel for ProcessesModel {
                 format::push_bytes(out, row.disk_bytes_per_second as i64);
                 out.push_str("/s");
             }
-            5 => format::push_u64(out, row.pid as u64),
-            6 => format::push_u64(out, row.thread_count as u64),
-            7 => format::push_u64(out, row.handle_count as u64),
-            8 => out.push_str(row.identity.path().unwrap_or("")),
+            5 => push_gpu(out, row),
+            6 => format::push_u64(out, row.pid as u64),
+            7 => format::push_u64(out, row.thread_count as u64),
+            8 => format::push_u64(out, row.handle_count as u64),
+            9 => out.push_str(row.identity.path().unwrap_or("")),
             _ => {}
         }
     }
@@ -81,9 +86,10 @@ impl GridModel for ProcessesModel {
             2 => SortKey::Real(row.cpu_percent),
             3 => SortKey::Number(row.memory),
             4 => SortKey::Real(row.disk_bytes_per_second),
-            5 => SortKey::Number(row.pid as u64),
-            6 => SortKey::Number(row.thread_count as u64),
-            7 => SortKey::Number(row.handle_count as u64),
+            5 => SortKey::Real(row.gpu_percent.unwrap_or(0.0)),
+            6 => SortKey::Number(row.pid as u64),
+            7 => SortKey::Number(row.thread_count as u64),
+            8 => SortKey::Number(row.handle_count as u64),
             _ => SortKey::Text(row.identity.path().unwrap_or("")),
         }
     }
@@ -115,7 +121,8 @@ impl ProcessesPage {
         let toolbar = Toolbar::create(
             hwnd,
             &[
-                (ID_END, "End task", ButtonKind::Danger),
+                (ID_END, END, ButtonKind::Danger),
+                (ID_RUN, "Run new task", ButtonKind::Tool),
                 (ID_RESTART_EXPLORER, "Restart Explorer", ButtonKind::Tool),
                 (ID_OPEN_LOCATION, "Open location", ButtonKind::Tool),
                 (ID_PROPERTIES, "Properties", ButtonKind::Tool),
@@ -132,54 +139,6 @@ impl ProcessesPage {
         self.parts.get().map(|parts| &parts.grid)
     }
 
-    fn end_selected(&self) {
-        let Some(grid) = self.grid() else {
-            return;
-        };
-        let (rows, selected) = grid.selection();
-        if selected.is_empty() {
-            return;
-        }
-
-        let hwnd = self.hwnd.get();
-        let has_critical = selected.iter().any(|index| is_critical(rows[*index].name()));
-        let confirm = app().settings.borrow().confirm_before_end_process;
-        if confirm || has_critical {
-            let target = if let [index] = selected[..] { format!("{} ({})", rows[index].name(), rows[index].pid) } else { format!("{} processes", selected.len()) };
-            if message_box(hwnd, &format!("End {target}?"), "End task", MB_YESNO | MB_ICONWARNING) != IDYES {
-                return;
-            }
-        }
-
-        for index in selected {
-            if !actions::end_process(&rows[index]) {
-                message_box(hwnd, &format!("Could not end {}. Access may be denied.", rows[index].name()), "End task", MB_OK | MB_ICONERROR);
-            }
-        }
-        app().window().request_refresh();
-    }
-
-    fn end_selected_tree(&self) {
-        let Some(grid) = self.grid() else {
-            return;
-        };
-        let Some((rows, index)) = grid.first_selected() else {
-            return;
-        };
-        let hwnd = self.hwnd.get();
-        let row = &rows[index];
-        let question = format!("End {} ({}) and all processes it started?", row.name(), row.pid);
-        if message_box(hwnd, &question, "End process tree", MB_YESNO | MB_ICONWARNING) != IDYES {
-            return;
-        }
-
-        let failed = actions::end_process_tree(row, &rows);
-        if !failed.is_empty() {
-            message_box(hwnd, &format!("Could not end {} process(es). Access may be denied.", failed.len()), "End process tree", MB_OK | MB_ICONERROR);
-        }
-        app().window().request_refresh();
-    }
-
     fn restart_explorer(&self) {
         let Some(grid) = self.grid() else {
             return;
@@ -190,22 +149,24 @@ impl ProcessesPage {
         app().window().request_refresh();
     }
 
-    fn with_selected(&self, title: &str, action: impl FnOnce(&ProcRow) -> ftm_core::Result<()>) {
-        let Some((rows, index)) = self.grid().and_then(Grid::first_selected) else {
-            return;
-        };
-        if let Err(error) = action(&rows[index]) {
-            message_box(self.hwnd.get(), &error.message, title, MB_OK | MB_ICONERROR);
+    fn run_new_task(&self) {
+        if let Err(error) = shell::show_run_dialog(app().main_hwnd(), "Run new task") {
+            message_box(self.hwnd.get(), &error.message, "Run new task", MB_OK | MB_ICONERROR);
         }
+        app().window().request_refresh();
     }
 
     fn command(&self, id: i32) {
+        let (hwnd, Some(grid)) = (self.hwnd.get(), self.grid()) else {
+            return;
+        };
         match id {
-            ID_END => self.end_selected(),
+            ID_END => end_selected(hwnd, grid, END),
+            ID_RUN => self.run_new_task(),
             ID_RESTART_EXPLORER => self.restart_explorer(),
-            ID_OPEN_LOCATION => self.with_selected("Open location", |row| row.identity.path().map_or(Ok(()), shell::open_file_location)),
-            ID_PROPERTIES => self.with_selected("Properties", |row| row.identity.path().map_or(Ok(()), shell::show_properties)),
-            ID_SEARCH_ONLINE => self.with_selected("Search online", |row| shell::search_online(row.name())),
+            ID_OPEN_LOCATION => with_selected(hwnd, grid, "Open location", |row| row.identity.path().map_or(Ok(()), shell::open_file_location)),
+            ID_PROPERTIES => with_selected(hwnd, grid, "Properties", |row| row.identity.path().map_or(Ok(()), shell::show_properties)),
+            ID_SEARCH_ONLINE => with_selected(hwnd, grid, "Search online", |row| shell::search_online(row.name())),
             ID_REFRESH => self.refresh(),
             _ => {}
         }
@@ -216,13 +177,16 @@ impl ProcessesPage {
             return;
         };
         let selected = grid.first_selected();
-        let has_selection = selected.is_some();
-        let has_path = selected.as_ref().is_some_and(|(rows, index)| rows[*index].identity.path().is_some_and(|path| !path.is_empty()));
+        let row = selected.as_ref().map(|(rows, index)| &rows[*index]);
+        let has_selection = row.is_some();
+        let has_path = row.is_some_and(|row| row.identity.path().is_some_and(|path| !path.is_empty()));
         let menu = Menu::new();
-        menu.item(MENU_END, "End task", has_selection)
+        add_switch_item(&menu, MENU_SWITCH, row);
+        menu.item(MENU_END, END, has_selection)
             .item(MENU_END_TREE, "End process tree", has_selection)
             .item(MENU_RESTART_EXPLORER, "Restart Explorer", true);
-        let path = selected.as_ref().and_then(|(rows, index)| rows[*index].identity.path());
+        add_efficiency_item(&menu, MENU_EFFICIENCY, row);
+        let path = row.filter(|row| row.identity.is_accessible()).and_then(|row| row.identity.path());
         cores::add_menu_item(&menu, MENU_CORES, path);
         menu.separator()
             .item(MENU_DETAILS, "Go to details", has_selection)
@@ -232,13 +196,19 @@ impl ProcessesPage {
         let table = grid.table.hwnd();
         let (x, y) = context_position(table, x, y, &win::client_rect(table));
         match menu.track(self.hwnd.get(), x, y) {
-            MENU_END => self.end_selected(),
-            MENU_END_TREE => self.end_selected_tree(),
+            MENU_SWITCH => {
+                if let Some(row) = row {
+                    switch_to(row);
+                }
+            }
+            MENU_END => self.command(ID_END),
+            MENU_END_TREE => end_selected_tree(self.hwnd.get(), grid),
             MENU_RESTART_EXPLORER => self.restart_explorer(),
+            MENU_EFFICIENCY => toggle_efficiency(self.hwnd.get(), grid),
             MENU_CORES => cores::toggle_program(app().main_hwnd(), path.unwrap_or("")),
             MENU_DETAILS => {
-                if let Some((rows, index)) = selected {
-                    app().window().go_to_details(rows[index].pid);
+                if let Some(row) = row {
+                    app().window().go_to_details(row.pid);
                 }
             }
             MENU_OPEN_LOCATION => self.command(ID_OPEN_LOCATION),
@@ -269,7 +239,7 @@ impl WindowProc for ProcessesPage {
             WM_NOTIFY => match parts.grid.notify(lparam) {
                 GridEvent::Handled(result) => Some(result),
                 GridEvent::DeletePressed => {
-                    self.end_selected();
+                    self.command(ID_END);
                     Some(0)
                 }
                 GridEvent::NotMine => None,

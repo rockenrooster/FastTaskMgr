@@ -154,19 +154,13 @@ impl Collection<'_> {
                 return;
             };
 
-            let name_bytes = &data[(at + 8).min(counter)..counter];
-            let mut name = [0u16; 160];
-            let mut length = 0;
-            for pair in name_bytes.chunks_exact(2) {
-                let unit = u16::from_le_bytes([pair[0], pair[1]]);
-                if unit == 0 || length == name.len() {
-                    break;
-                }
-                name[length] = unit;
-                length += 1;
+            // Read in place: the block starts aligned, and the sizes in it are multiples of eight.
+            // SAFETY: any bytes make valid UTF-16 units.
+            let (unaligned, name, _) = unsafe { data[at + 8..counter].align_to::<u16>() };
+            if !unaligned.is_empty() {
+                return;
             }
-
-            visitor(&name[..length], value);
+            visitor(name.split(|unit| *unit == 0).next().unwrap_or(&[]), value);
             at = counter + counter_size as usize;
         }
     }

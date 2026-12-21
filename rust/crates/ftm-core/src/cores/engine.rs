@@ -3,14 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-
 use super::rules::{Rules, is_refused};
 use super::topology::Halves;
 use super::tree::Tree;
 use super::usage::{Meter, Usage};
 use crate::proc::actions::{query_affinity_masks, swap_affinity};
-use crate::proc::image_path;
+use crate::proc::{image_path, own_session_id};
 use crate::proc::snapshot::{RawProcess, Snapshot};
 use crate::settings::Program;
 use crate::win::from_wide;
@@ -52,9 +50,17 @@ impl Engine {
         if let Some(mask) = read_mask(own_pid).filter(|mask| halves.is_marker(*mask)) {
             let _ = swap_affinity(own_pid, 0, mask, halves.all);
         }
-        let mut session = 0;
-        unsafe { ProcessIdToSessionId(own_pid, &mut session) };
-        Engine { halves, rules: Rules::default(), current: halves.background, snapshot: Snapshot::new(), seen: HashSet::new(), denied: HashSet::new(), looks: 0, session, meter: Meter::default() }
+        Engine {
+            halves,
+            rules: Rules::default(),
+            current: halves.background,
+            snapshot: Snapshot::new(),
+            seen: HashSet::new(),
+            denied: HashSet::new(),
+            looks: 0,
+            session: own_session_id(),
+            meter: Meter::default(),
+        }
     }
 
     /// Processor time by program while somebody was at the PC. Set it to go on from earlier figures.
@@ -149,6 +155,11 @@ impl Engine {
             }
         }
         self.snapshot.release();
+    }
+
+    /// False while a pass still looks for processes that missed the last switch.
+    pub fn is_settled(&self) -> bool {
+        self.looks == 0
     }
 
     /// The window in front belongs to this process. A program that is only limited because a
@@ -462,7 +473,9 @@ mod tests {
         assert!(engine.count() >= 3);
 
         // Away and back again, then off.
+        assert!(engine.is_settled());
         assert!(engine.set_away(true) >= 3);
+        assert!(!engine.is_settled());
         assert!([agent.pid(), before, after].iter().all(|pid| read_mask(*pid) == Some(lab.halves.away)));
         engine.set_away(false);
         assert!([agent.pid(), before, after].iter().all(|pid| read_mask(*pid) == Some(lab.halves.background)));
