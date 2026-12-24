@@ -6,6 +6,9 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+### Fixed
+- Performance: hidden network graphs of Hyper-V and WSL came back after every restart of the PC, because Windows gives those adapters a new ID each time. They are now also remembered by name. Open the Performance page once after updating; a graph that is back by then has to be hidden one last time.
+
 ## 0.2.0.9 - 2026-12-21
 
 ### Added

@@ -54,11 +54,28 @@ const DETAIL_MIN: i32 = 220;
 #[derive(PartialEq)]
 struct Item {
     key: String,
+    /// Another key a hidden tile is remembered by, when `key` may not last (`NetSample::name_key`).
+    name_key: Option<String>,
     title: String,
     subtitle: String,
     color: u32,
     /// Bits per second a network adapter can carry; 0 for everything else.
     link_speed: i64,
+}
+
+impl Item {
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.key).chain(&self.name_key)
+    }
+
+    fn is_hidden(&self, hidden: &[String]) -> bool {
+        self.keys().any(|key| hidden.contains(key))
+    }
+}
+
+/// The names of tiles that `hidden` only knows by a key that may not last.
+fn missing_name_keys(items: &[Item], hidden: &[String]) -> Vec<String> {
+    items.iter().filter(|item| item.is_hidden(hidden)).filter_map(|item| item.name_key.clone()).filter(|key| !hidden.contains(key)).collect()
 }
 
 #[derive(Default, PartialEq)]
@@ -189,7 +206,7 @@ impl PerformancePage {
         };
         let readings = app.sensors.latest();
         let hidden = app.settings.borrow().hidden_performance_items.clone();
-        let (layout_changed, changed_stats, changed_tiles, header_changed, graph_changed) = {
+        let (missing, layout_changed, changed_stats, changed_tiles, header_changed, graph_changed) = {
             let mut state = self.state.borrow_mut();
             let previous_stats = std::mem::take(&mut state.stats);
             let previous_visible = std::mem::take(&mut state.visible);
@@ -197,7 +214,7 @@ impl PerformancePage {
             let previous_header = (std::mem::take(&mut state.title), std::mem::take(&mut state.subtitle));
             let previous_graph = std::mem::take(&mut state.graph);
             let previous_items = std::mem::replace(&mut state.items, build_items(&sample, &readings));
-            let visible: Vec<usize> = (0..state.items.len()).filter(|index| !hidden.contains(&state.items[*index].key)).collect();
+            let visible: Vec<usize> = (0..state.items.len()).filter(|index| !state.items[*index].is_hidden(&hidden)).collect();
             if !visible.iter().any(|index| state.items[*index].key == state.selected) {
                 state.selected = visible.first().map_or_else(|| "cpu".to_string(), |index| state.items[*index].key.clone());
             }
@@ -213,8 +230,13 @@ impl PerformancePage {
             let changed_stats: Vec<usize> = (0..state.stats.len()).filter(|index| previous_stats.get(*index) != state.stats.get(*index)).collect();
             let changed_tiles: Vec<usize> = (0..state.visible.len()).filter(|position| previous_items.get(state.visible[*position]) != state.items.get(state.visible[*position])).collect();
             let header_changed = previous_header.0 != state.title || previous_header.1 != state.subtitle;
-            (layout_changed, changed_stats, changed_tiles, header_changed, previous_graph != state.graph)
+            (missing_name_keys(&state.items, &hidden), layout_changed, changed_stats, changed_tiles, header_changed, previous_graph != state.graph)
         };
+        // Hidden by an earlier version, or renamed since.
+        if !missing.is_empty() {
+            app.settings.borrow_mut().hidden_performance_items.extend(missing);
+            app.settings.borrow().save_later();
+        }
 
         let Some(windows) = self.windows.get() else {
             return;
@@ -473,9 +495,10 @@ impl PerformancePage {
             let hidden = app().settings.borrow().hidden_performance_items.clone();
             let target = target_index.map(|index| {
                 let item = &state.items[state.visible[index]];
-                (item.key.clone(), item.title.clone())
+                (item.keys().cloned().collect::<Vec<_>>(), item.title.clone())
             });
-            let hidden_items: Vec<(String, String)> = state.items.iter().filter(|item| hidden.contains(&item.key)).map(|item| (item.key.clone(), item.title.clone())).collect();
+            let hidden_items: Vec<(Vec<String>, String)> =
+                state.items.iter().filter(|item| item.is_hidden(&hidden)).map(|item| (item.keys().cloned().collect(), item.title.clone())).collect();
             (target, hidden_items, state.visible.len())
         };
 
@@ -498,8 +521,8 @@ impl PerformancePage {
         let chosen = menu.track(self.hwnd.get(), point.x, point.y);
         match chosen {
             MENU_HIDE => {
-                if let Some((key, _)) = target {
-                    self.set_hidden(&key, true);
+                if let Some((keys, _)) = target {
+                    self.set_hidden(&keys, true);
                 }
             }
             MENU_SHOW_ALL => {
@@ -507,22 +530,22 @@ impl PerformancePage {
                 self.save_hidden();
             }
             id if id >= MENU_SHOW_BASE => {
-                if let Some((key, _)) = hidden_items.get((id - MENU_SHOW_BASE) as usize) {
-                    self.set_hidden(key, false);
+                if let Some((keys, _)) = hidden_items.get((id - MENU_SHOW_BASE) as usize) {
+                    self.set_hidden(keys, false);
                 }
             }
             _ => {}
         }
     }
 
-    fn set_hidden(&self, key: &str, hidden: bool) {
+    /// `keys`: all the keys of one tile.
+    fn set_hidden(&self, keys: &[String], hidden: bool) {
         {
             let mut settings = app().settings.borrow_mut();
-            let keys = &mut settings.hidden_performance_items;
-            if hidden && !keys.iter().any(|known| known == key) {
-                keys.push(key.to_string());
-            } else if !hidden {
-                keys.retain(|known| known != key);
+            let known = &mut settings.hidden_performance_items;
+            known.retain(|key| !keys.contains(key));
+            if hidden {
+                known.extend_from_slice(keys);
             }
         }
         self.save_hidden();
@@ -1109,6 +1132,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
     let mut items = vec![
         Item {
             key: "cpu".into(),
+            name_key: None,
             title: "CPU".into(),
             subtitle: format!("{}%  {} GHz{}", whole(sample.cpu_percent), format::fixed(sample.cpu_speed_ghz, 2), temperature_suffix(readings.cpu_temperature_celsius)),
             color: CPU_COLOR,
@@ -1116,6 +1140,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
         },
         Item {
             key: "memory".into(),
+            name_key: None,
             title: "Memory".into(),
             subtitle: format!(
                 "{} / {} ({}%)",
@@ -1131,6 +1156,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
     for disk in &sample.disks {
         items.push(Item {
             key: disk.key.clone(),
+            name_key: None,
             title: disk.name.clone(),
             subtitle: format!(
                 "Active {}%{}  R: {}  W: {}",
@@ -1146,6 +1172,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
     for network in &sample.networks {
         items.push(Item {
             key: network.key.clone(),
+            name_key: network.name_key.clone(),
             title: network.name.clone(),
             subtitle: network_subtitle(network),
             color: NETWORK_COLOR,
@@ -1155,6 +1182,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
     for gpu in &sample.gpus {
         items.push(Item {
             key: gpu.key.clone(),
+            name_key: None,
             title: gpu.name.clone(),
             subtitle: format!("{}%{}  {}", whole(gpu.utilization_percent), temperature_suffix(readings.gpu_temperature_celsius), gpu_memory_text(gpu)),
             color: GPU_COLOR,
@@ -1307,6 +1335,33 @@ fn build_detail(state: &mut State, sample: &PerfSample, readings: &HardwareReadi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_adapters_stay_hidden_with_another_guid() {
+        let item = |key: &str, name_key: Option<&str>| Item {
+            key: key.into(),
+            name_key: name_key.map(Into::into),
+            title: String::new(),
+            subtitle: String::new(),
+            color: 0,
+            link_speed: 0,
+        };
+        let items = |guid, name_key| [item("cpu", None), item(guid, name_key)];
+        let name = "net:vEthernet (Default Switch)";
+
+        // Settings of an earlier version have the GUID only; the name is learned from it.
+        let mut hidden = vec!["net:{A}".to_string()];
+        let before = items("net:{A}", Some(name));
+        assert!(before[1].is_hidden(&hidden) && !before[0].is_hidden(&hidden));
+        hidden.extend(missing_name_keys(&before, &hidden));
+        assert_eq!(hidden, ["net:{A}", name]);
+
+        let after = items("net:{B}", Some(name));
+        assert!(after[1].is_hidden(&hidden));
+        assert!(missing_name_keys(&after, &hidden).is_empty());
+        assert!(!items("net:{C}", Some("net:vEthernet (WSL)"))[1].is_hidden(&hidden));
+        assert!(!items("net:{D}", None)[1].is_hidden(&hidden));
+    }
 
     #[test]
     fn temperature_texts() {

@@ -25,6 +25,8 @@ const ADAPTER_REFRESH: Duration = Duration::from_secs(15);
 const IF_TYPE_FASTETHER: u32 = 62;
 const IF_TYPE_FASTETHER_FX: u32 = 69;
 const IF_TYPE_GIGABITETHERNET: u32 = 117;
+/// ConnectorPresent in `MIB_IF_ROW2::InterfaceAndOperStatusFlags`: there is a network port.
+const CONNECTOR_PRESENT: u8 = 1 << 2;
 
 /// Adapters whose name or description contains one of these are virtual or tunnel
 /// interfaces that Task Manager's Performance page does not show.
@@ -46,6 +48,7 @@ struct Adapter {
     /// The interface's metric (Windows prefers the lowest) and index.
     order: (u32, u32),
     key: String,
+    name_key: Option<String>,
     /// "Wi-Fi" or "Ethernet".
     kind: &'static str,
     friendly_name: String,
@@ -90,6 +93,7 @@ impl NetSampler {
             let speed_bytes = adapter.link_speed as f64 / 8.0;
             samples.push(NetSample {
                 key: adapter.key.clone(),
+                name_key: adapter.name_key.clone(),
                 name: adapter.kind.to_string(),
                 description: adapter.friendly_name.clone(),
                 ip_address: adapter.ip_address.clone(),
@@ -172,6 +176,7 @@ fn enumerate_adapters() -> Option<Vec<Adapter>> {
                 "net:{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
                 guid.data1, guid.data2, guid.data3, tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7]
             ),
+            name_key: name_key(row.InterfaceAndOperStatusFlags._bitfield, &friendly_name),
             kind: if row.Type == IF_TYPE_IEEE80211 { "Wi-Fi" } else { "Ethernet" },
             friendly_name,
             ip_address,
@@ -180,6 +185,11 @@ fn enumerate_adapters() -> Option<Vec<Adapter>> {
     }
     unsafe { FreeMibTable(table.cast()) };
     Some(adapters)
+}
+
+/// A real adapter keeps its GUID, and a name such as "Ethernet 2" can pass to another one.
+fn name_key(flags: u8, friendly_name: &str) -> Option<String> {
+    (flags & CONNECTOR_PRESENT == 0 && !friendly_name.is_empty()).then(|| format!("net:{friendly_name}"))
 }
 
 fn interface_metric(luid: u64) -> u32 {
@@ -216,6 +226,14 @@ mod tests {
         assert!(!is_visible(true, IF_TYPE_ETHERNET_CSMACD, "10.8.0.2", "OpenVPN TAP-Windows6", "TAP adapter"));
         assert!(!is_visible(true, IF_TYPE_ETHERNET_CSMACD, "172.17.0.1", "vEthernet (Docker)", "Hyper-V Virtual Ethernet Adapter"));
         assert!(!is_visible(true, IF_TYPE_ETHERNET_CSMACD, "100.64.0.1", "Tailscale", "Tailscale Tunnel"));
+    }
+
+    #[test]
+    fn only_software_adapters_are_known_by_name() {
+        assert_eq!(name_key(0, "vEthernet (Default Switch)").as_deref(), Some("net:vEthernet (Default Switch)"));
+        assert_eq!(name_key(0b101, "Ethernet 5"), None);
+        assert_eq!(name_key(CONNECTOR_PRESENT, "Ethernet 3"), None);
+        assert_eq!(name_key(0, ""), None);
     }
 
     #[test]

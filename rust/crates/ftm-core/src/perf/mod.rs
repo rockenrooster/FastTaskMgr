@@ -55,6 +55,9 @@ pub struct DiskSample {
 pub struct NetSample {
     /// "net:{adapter GUID}"
     pub key: String,
+    /// "net:connection name", for an adapter that exists in software only. Hyper-V and WSL make
+    /// theirs anew at every start of Windows, with another GUID but the same name.
+    pub name_key: Option<String>,
     /// "Wi-Fi" or "Ethernet".
     pub name: String,
     /// The connection's friendly name.
