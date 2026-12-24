@@ -6,6 +6,8 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+## 0.2.0.11 - 2026-12-23
+
 ### Fixed
 - Performance: a disk in a StableBit DrivePool pool that also has a drive letter was missing from the pool's graphs and figures. It is now shown there again, and keeps its own graph as well.
 
