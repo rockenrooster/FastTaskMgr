@@ -81,7 +81,10 @@ impl History {
         for disk in &sample.disks {
             self.push_keyed(&disk.key, disk.active_percent);
             for member in &disk.members {
-                self.push_keyed(&member.key, member.active_percent);
+                // A member with a drive letter has a tile of its own, which records it.
+                if !sample.disks.iter().any(|disk| disk.key == member.key) {
+                    self.push_keyed(&member.key, member.active_percent);
+                }
             }
         }
         for network in &sample.networks {
@@ -202,5 +205,15 @@ mod tests {
         history.record(&sample(&["disk:0", "disk:3"]));
         assert_eq!(history.series("disk:3").map(Series::len), Some(1));
         assert_eq!(history.series("disk:0").map(Series::len), Some(93));
+
+        // A pool member with a drive letter is in the sample twice, but recorded once.
+        let mut pool = sample(&["disk:6", "disk:4"]);
+        pool.disks[0].members = sample(&["disk:3", "disk:4"]).disks;
+        let mut history = History::new();
+        history.record(&pool);
+        history.record(&pool);
+        for key in ["disk:3", "disk:4", "disk:6"] {
+            assert_eq!(history.series(key).map(Series::len), Some(2), "{key}");
+        }
     }
 }

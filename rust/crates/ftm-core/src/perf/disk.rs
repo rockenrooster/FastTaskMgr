@@ -278,8 +278,8 @@ fn read_layout(pools: &mut PoolMapper) -> Layout {
     Layout { present, models, inventory, pool_members }
 }
 
-/// Which pool each member disk belongs to. Pool member volumes are hidden (no drive letter)
-/// and carry a "PoolPart.*" folder at their root. Attribution to a specific pool compares
+/// Which pool each member disk belongs to. Pool member volumes carry a "PoolPart.*" folder at
+/// their root; most have no drive letter, but one may be given to use the disk directly too. Attribution to a specific pool compares
 /// top-level folder names inside the PoolPart with each pool root. Listing those folders
 /// touches every member disk (and the last-access times on it), so once it has given an answer
 /// it is only done again when the volumes or letters change.
@@ -325,8 +325,8 @@ fn build_tiles(raw: &[RawDisk], pool_members: &HashMap<u32, String>) -> Vec<Disk
 
     let mut tiles = Vec::with_capacity(ordered.len());
     for disk in ordered {
-        if pool_members.contains_key(&disk.index) {
-            continue; // shown nested under its pool tile
+        if disk.letters.is_empty() && pool_members.contains_key(&disk.index) {
+            continue; // shown nested under its pool tile; with a letter it has its own as well
         }
 
         let members: Vec<&RawDisk> = if disk.letters.is_empty() || !is_pool_disk(&disk.model) {
@@ -549,8 +549,8 @@ fn build_pool_member_map(pool_letters: &[String], volumes: &[VolumeInfo]) -> Has
         pool_letters.iter().map(|letter| (letter.clone(), top_level_directory_names(&format!("{letter}\\")))).collect();
 
     for volume in volumes {
-        if volume.mount_paths.iter().any(|path| path.len() <= 3) || volume.disk_numbers.is_empty() {
-            continue; // volumes with a drive letter are not hidden pool members
+        if is_pool_root(volume, pool_letters) || volume.disk_numbers.is_empty() {
+            continue;
         }
 
         let Some(pool_part) = first_pool_part(&volume.guid_path) else {
@@ -564,6 +564,11 @@ fn build_pool_member_map(pool_letters: &[String], volumes: &[VolumeInfo]) -> Has
         }
     }
     map
+}
+
+/// The pool's own volume, which is not one of its members.
+fn is_pool_root(volume: &VolumeInfo, pool_letters: &[String]) -> bool {
+    volume.mount_paths.iter().any(|path| pool_letters.iter().any(|letter| eq_ignore_case(path.trim_end_matches('\\'), letter)))
 }
 
 fn first_pool_part(volume_root: &str) -> Option<String> {
@@ -659,6 +664,29 @@ mod tests {
         assert_eq!(pool.active_percent, 70.0);
         assert_eq!(pool.read_bytes_per_second, 200.0 + 300.0);
         assert_eq!(pool.members.iter().map(|member| member.name.as_str()).collect::<Vec<_>>(), ["Disk 1 (HGST A)", "Disk 2 (HGST B)"]);
+    }
+
+    #[test]
+    fn a_pool_member_with_a_letter_is_shown_in_both_places() {
+        let raw = [disk(3, &[], "INTEL", 10.0), disk(4, &["S:"], "SPCC", 60.0), disk(6, &["D:"], "COVECUBE CoveFsDisk", 0.0)];
+        let members = HashMap::from([(3, "D:".to_string()), (4, "D:".to_string())]);
+        let tiles = build_tiles(&raw, &members);
+        assert_eq!(tiles.iter().map(|tile| tile.name.as_str()).collect::<Vec<_>>(), ["Pool (D:)", "Disk 4 (S:)"]);
+        assert_eq!(tiles[0].members.iter().map(|member| member.name.as_str()).collect::<Vec<_>>(), ["Disk 3 (INTEL)", "Disk 4 (S:)"]);
+        assert_eq!(tiles[0].active_percent, 60.0);
+    }
+
+    #[test]
+    fn members_are_found_with_and_without_a_letter() {
+        let root = std::env::temp_dir().join(format!("ftm-members-{}", std::process::id()));
+        let volume = |name: &str, mount: &[&str], disk: u32| {
+            std::fs::create_dir_all(root.join(name).join("PoolPart.0f3c")).expect("folder");
+            VolumeInfo { guid_path: format!("{}\\", root.join(name).display()), mount_paths: mount.iter().map(|path| path.to_string()).collect(), disk_numbers: vec![disk] }
+        };
+        let volumes = [volume("hidden", &[], 3), volume("lettered", &["S:\\"], 4), volume("pool", &["?:\\"], 6)];
+        let map = build_pool_member_map(&["?:".to_string()], &volumes);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(map, HashMap::from([(3, "?:".to_string()), (4, "?:".to_string())]));
     }
 
     #[test]
