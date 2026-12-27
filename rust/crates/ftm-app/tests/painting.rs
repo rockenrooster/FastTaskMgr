@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GENERIC_ALL, HWND, POINT, RECT, WAIT_OBJECT_0};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACKNESS, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
-    GetDIBits, GetUpdateRect, PatBlt, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
+    GetDIBits, GetUpdateRect, PatBlt, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -18,11 +18,13 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop};
 use windows_sys::Win32::System::Threading::{CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject};
+use windows_sys::Win32::UI::Controls::{LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVM_GETTOPINDEX, LVNI_SELECTED};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_GETCURSEL, FindWindowExW, GW_CHILD, GW_HWNDNEXT, GetClassNameW, GetClientRect, GetDlgCtrlID, GetScrollPos, GetWindow, GetWindowRect, IsWindowVisible, PostMessageW,
     SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_TOP, SB_VERT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, WHEEL_DELTA, WM_CLOSE,
-    WM_COMMAND, WM_GETTEXT, WM_MOUSEWHEEL, WM_NULL, WM_VSCROLL,
+    WM_COMMAND, WM_GETTEXT, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NULL, WM_SETTEXT, WM_VSCROLL,
 };
 
 use ftm_core::settings::{Program, Settings, UpdateSpeed, data_dir};
@@ -33,6 +35,10 @@ const PAGES: [&str; 7] = ["Processes", "Performance", "Startup apps", "Users", "
 
 #[test]
 fn nothing_on_the_window_is_stale() {
+    // Check every RGB channel, including the last pixel. GDI leaves the high byte undefined.
+    let blank = [0; 6];
+    assert_eq!(pixel_difference(3, &blank, &[0xff00_0000; 6]), None);
+    assert_eq!(pixel_difference(3, &blank, &[0, 1, 0, 0x100, 0, 0x10000]).as_deref(), Some("3 wrong pixels between (0, 0) and (2, 1)"));
     let name = format!("paintingtest{}", std::process::id());
     unsafe {
         // SAFETY: this is the only test in its process, and no other thread is running yet.
@@ -61,6 +67,9 @@ fn nothing_on_the_window_is_stale() {
         for name in PAGES.into_iter().filter(|_| all) {
             app.open(name);
             app.is_right(|| resize(&app, name, width, height));
+            if matches!(name, "Processes" | "Details") {
+                app.is_right(|| app.search());
+            }
         }
         app.close();
     }
@@ -217,6 +226,34 @@ impl App {
         children(self.window).into_iter().find(|hwnd| class(*hwnd) == "FastTaskMgr.Panel" && visible(*hwnd)).expect("page")
     }
 
+    fn search(&self) -> Vec<String> {
+        let field = children(self.window).into_iter().find(|hwnd| class(*hwnd) == "Edit" && visible(*hwnd)).expect("search box");
+        let table = children(self.page()).into_iter().find(|hwnd| class(*hwnd) == "SysListView32").expect("list");
+        let count = || send(table, LVM_GETITEMCOUNT, 0, 0);
+        let selected = || send(table, LVM_GETSELECTEDCOUNT, 0, 0);
+        let mut wrong = Vec::new();
+        for (query, expected) in [("status:missing".to_string(), 0), (format!("PiD: {}", self.pid), 1)] {
+            send(field, WM_SETTEXT, 0, to_wide(&query).as_ptr() as isize);
+            wait_for(&query, || (count() == expected).then_some(()));
+            if let Some(difference) = self.stale() {
+                wrong.push(format!("{query}: {difference}"));
+            }
+        }
+        assert_eq!(selected(), 0);
+        unsafe { PostMessageW(field, WM_KEYDOWN, VK_RETURN as usize, 0) };
+        wait_for("Enter to select the result", || (selected() == 1).then_some(()));
+        unsafe { PostMessageW(table, WM_KEYDOWN, VK_ESCAPE as usize, 0) };
+        wait_for("Esc to clear the search", || (count() > 1 && text(field).is_empty()).then_some(()));
+        assert_eq!(selected(), 1, "clearing the search lost the process");
+        let row = send(table, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+        let top = send(table, LVM_GETTOPINDEX, 0, 0);
+        assert!((top..top + send(table, LVM_GETCOUNTPERPAGE, 0, 0)).contains(&row), "selected row {row} is out of sight from {top}");
+        if let Some(difference) = self.stale() {
+            wrong.push(format!("cleared: {difference}"));
+        }
+        wrong
+    }
+
     fn resize(&self, width: i32, height: i32) {
         unsafe { SetWindowPos(self.window, null_mut(), 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) };
     }
@@ -262,7 +299,7 @@ impl App {
             let memory = CreateCompatibleDC(window);
             let bitmap = CreateCompatibleBitmap(window, width, height);
             let previous = SelectObject(memory, bitmap);
-            BitBlt(memory, 0, 0, width, height, window, 0, 0, SRCCOPY);
+            assert_ne!(BitBlt(memory, 0, 0, width, height, window, 0, 0, SRCCOPY), 0, "copy the window");
             SelectObject(memory, previous);
             let mut info: BITMAPINFO = zeroed();
             info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
@@ -277,15 +314,10 @@ impl App {
     /// Paints everything anew. Says what was on the window before, if that was something else.
     fn stale(&self) -> Option<String> {
         let (width, seen) = self.read();
-        unsafe { RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN) };
-        let (_, right) = self.read();
-        if seen == right {
-            return None; // much faster than looking at each pixel
-        }
-        // The fourth byte of a pixel means nothing.
-        let wrong = || (0i32..).zip(seen.iter().zip(&right)).filter(|(_, (seen, right))| (*seen ^ *right) << 8 != 0).map(|(index, _)| (index % width, index / width));
-        let (left, top) = (wrong().map(|(x, _)| x).min()?, wrong().map(|(_, y)| y).min()?);
-        Some(format!("{} wrong pixels between ({left}, {top}) and ({}, {})", wrong().count(), wrong().map(|(x, _)| x).max()?, wrong().map(|(_, y)| y).max()?))
+        unsafe { RedrawWindow(self.window, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW) };
+        let (new_width, right) = self.read();
+        assert_eq!((width, seen.len()), (new_width, right.len()), "the repaint changed the size of the window");
+        pixel_difference(width as usize, &seen, &right)
     }
 
     /// All the checks would pass if they could not see the window, so one has to fail first.
@@ -303,6 +335,30 @@ impl App {
         });
         assert!(noticed, "a black patch on the page goes unnoticed");
     }
+}
+
+/// Compare whole scanlines first. Find the bounds and count in the same pass, even on a
+/// busy page where a few live figures often change between the two pictures.
+fn pixel_difference(width: usize, seen: &[u32], right: &[u32]) -> Option<String> {
+    if seen == right {
+        return None;
+    }
+    let (mut count, mut left, mut top, mut last, mut bottom) = (0, width, usize::MAX, 0, 0);
+    for (y, (a, b)) in seen.chunks(width).zip(right.chunks(width)).enumerate() {
+        if a == b {
+            continue;
+        }
+        for (x, (a, b)) in a.iter().zip(b).enumerate() {
+            if (a ^ b) & 0x00ff_ffff != 0 {
+                count += 1;
+                left = left.min(x);
+                last = last.max(x);
+                top = top.min(y);
+                bottom = y;
+            }
+        }
+    }
+    (count != 0).then(|| format!("{count} wrong pixels between ({left}, {top}) and ({last}, {bottom})"))
 }
 
 fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {

@@ -887,10 +887,6 @@ impl Page for SettingsPage {
         PageKind::Settings
     }
 
-    fn uses_search(&self) -> bool {
-        false
-    }
-
     fn activate(&self) {
         self.load_controls();
         self.refresh_cores_texts();

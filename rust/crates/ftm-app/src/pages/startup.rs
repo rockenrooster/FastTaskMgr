@@ -36,7 +36,7 @@ impl GridModel for StartupModel {
         match column {
             0 => out.push_str(&row.name),
             1 => out.push_str(&row.publisher),
-            2 => out.push_str(if row.enabled { "Enabled" } else { "Disabled" }),
+            2 => out.push_str(Self::status(row)),
             3 => out.push_str(&row.command),
             4 => out.push_str(&row.source),
             _ => {}
@@ -55,6 +55,10 @@ impl GridModel for StartupModel {
 
     fn matches(row: &StartupItem, filter: &str) -> bool {
         has(&row.name, filter) || has(&row.entry_name, filter) || has(&row.publisher, filter) || has(&row.command, filter) || has(&row.source, filter)
+    }
+
+    fn status(row: &StartupItem) -> &str {
+        if row.enabled { "Enabled" } else { "Disabled" }
     }
 
     fn key(row: &StartupItem) -> u64 {
@@ -236,10 +240,8 @@ impl Page for StartupPage {
         PageKind::Startup
     }
 
-    fn apply_search(&self, text: &str) {
-        if let Some(grid) = self.grid() {
-            grid.set_filter(text);
-        }
+    fn list(&self) -> Option<&dyn super::PageList> {
+        self.grid().map(|grid| grid as &dyn super::PageList)
     }
 
     fn activate(&self) {
@@ -248,10 +250,6 @@ impl Page for StartupPage {
 
     fn refresh(&self) {
         self.load();
-    }
-
-    fn focus_target(&self) -> HWND {
-        self.parts.get().map_or(std::ptr::null_mut(), |parts| parts.grid.table.hwnd())
     }
 
     fn apply_theme(&self) {

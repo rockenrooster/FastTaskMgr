@@ -95,7 +95,15 @@ impl GridModel for ProcessesModel {
     }
 
     fn matches(row: &ProcRow, filter: &str) -> bool {
-        has(row.name(), filter) || number_contains(row.pid as u64, filter) || row.identity.path().is_some_and(|path| has(path, filter))
+        row.identity.name_key.contains(filter) || number_contains(row.pid as u64, filter) || row.identity.path().is_some_and(|path| has(path, filter))
+    }
+
+    fn status(row: &ProcRow) -> &str {
+        row.status.as_str()
+    }
+
+    fn pid(row: &ProcRow) -> Option<u32> {
+        Some(row.pid)
     }
 
     fn key(row: &ProcRow) -> u64 {
@@ -208,7 +216,7 @@ impl ProcessesPage {
             MENU_CORES => cores::toggle_program(app().main_hwnd(), path.unwrap_or("")),
             MENU_DETAILS => {
                 if let Some(row) = row {
-                    app().window().go_to_details(row.pid);
+                    app().window().go_to_details(super::details::ProcessTarget::Process { pid: row.pid, create_time: row.create_time });
                 }
             }
             MENU_OPEN_LOCATION => self.command(ID_OPEN_LOCATION),
@@ -262,10 +270,8 @@ impl Page for ProcessesPage {
         PageKind::Processes
     }
 
-    fn apply_search(&self, text: &str) {
-        if let Some(grid) = self.grid() {
-            grid.set_filter(text);
-        }
+    fn list(&self) -> Option<&dyn super::PageList> {
+        self.grid().map(|grid| grid as &dyn super::PageList)
     }
 
     fn activate(&self) {
@@ -290,10 +296,6 @@ impl Page for ProcessesPage {
 
     fn refresh(&self) {
         app().window().request_refresh();
-    }
-
-    fn focus_target(&self) -> HWND {
-        self.parts.get().map_or(std::ptr::null_mut(), |parts| parts.grid.table.hwnd())
     }
 
     fn apply_theme(&self) {

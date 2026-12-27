@@ -931,10 +931,6 @@ impl Page for PerformancePage {
         PageKind::Performance
     }
 
-    fn uses_search(&self) -> bool {
-        false
-    }
-
     fn activate(&self) {
         self.active.set(true);
         self.update_sensor_polling();

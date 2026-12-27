@@ -17,7 +17,7 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | GPU usage per process | Done | PerfLib V2 "GPU Engine" counter set | Utilization of the engine the process uses most, on Processes and Details; read together with the system figure. Blank where the counter set is missing. |
 | Power usage | Not possible yet | Heuristic candidate | Not implemented. |
 | Process icons | Not possible yet | Shell extraction candidate | Not implemented. |
-| Search/filter processes | Done | In-memory row filter | Name, PID, and path, case-insensitive. |
+| Search/filter processes | Done | In-memory row filter | Case-insensitive search, exact PID with `pid:`, status with `status:`, live match count. Enter selects the first result and Esc clears the filter. |
 | Sort process columns | Done | Typed comparisons | Activity columns sort largest first on the first click; sort is remembered per page. |
 | End task | Needs elevation | OpenProcess + TerminateProcess | Confirms the PID still belongs to the sampled process; Delete key ends the selection. Ending the app itself is the same as Exit. |
 | Run new task | Partial | The shell's Run dialog | Programs get the app's own rights, and the dialog says so when those are an administrator's; there is no choice of rights. |
@@ -26,7 +26,7 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | Open file location | Done | Explorer select command | Disabled when path unavailable. |
 | Properties | Done | Shell properties verb | Disabled when path unavailable. |
 | Search online | Done | Default browser URL | Only user-triggered network action. |
-| Go to details | Done | In-app navigation | Context menu jumps to Details and selects the row. |
+| Go to details | Done | In-app navigation | Selects the matching PID and creation time. Clears the selection when the process is gone. |
 | Efficiency/suspended status | Done | Snapshot thread states; Get/SetProcessInformation(ProcessPowerThrottling) + idle priority | Both are shown; efficiency mode is turned on and off from the context menu on Processes and Details. |
 | Performance page shell | Done | Custom painting, four windows | Clickable sidebar tiles with a right-click menu to hide them, resizable sidebar, detail graphs, stats with tooltips for cut-off names. |
 | CPU utilization graph | Done | GetSystemTimes + SystemProcessorPerformanceInformation | Total CPU plus per-logical-processor graphs. |
@@ -63,7 +63,7 @@ Target: Windows 11 Task Manager behavior on Windows 11 x64. Status values track 
 | Services page | Done | Service Control Manager APIs | Name, PID, description, status, display name, group; read again every 5 seconds while on screen. |
 | Service start/stop/restart | Needs elevation | StartService/ControlService | Restart waits for the service to stop before starting. |
 | Open Services console | Done | ShellExecute services.msc | User-triggered. |
-| Go to details for service process | Done | In-app navigation | Context menu jumps to Details when the service has a PID. |
+| Go to details for service process | Done | In-app navigation | Checks the service PID and rejects processes started after the service listing. |
 | Settings page | Done | JSON in LocalAppData | `%LocalAppData%\FastTaskMgrRust\settings.json`, in the .NET app's format; the first run copies the .NET app's settings (except "Always start as admin"), then the two are kept apart. |
 | Always on top | Done | HWND_TOPMOST | Stored setting. |
 | Minimize/hide behavior | Done | Window state + notification area icon | Hide-on-minimize with tray icon restore and exit; the icon comes back after Explorer restarts. While background cores are on, closing the window hides it too. Hidden, the app runs at idle priority. |

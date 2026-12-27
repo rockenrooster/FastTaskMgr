@@ -10,7 +10,7 @@ pub mod settings;
 pub mod startup;
 pub mod users;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -29,7 +29,7 @@ use crate::app::app;
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::gdi::{Paint, fill};
 use crate::ui::table::{Column, Table, TableNotify, TableSource};
-use crate::ui::win::{WindowProc, client_rect, move_window};
+use crate::ui::win::{WindowProc, client_rect, invalidate, move_window};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PageKind {
@@ -98,11 +98,10 @@ pub trait Page: WindowProc {
     fn hwnd(&self) -> HWND;
     fn kind(&self) -> PageKind;
 
-    fn uses_search(&self) -> bool {
-        true
+    /// The list controlled by the main window's search box.
+    fn list(&self) -> Option<&dyn PageList> {
+        None
     }
-
-    fn apply_search(&self, _text: &str) {}
 
     /// The page became the one on screen (also after the window comes back from the tray).
     fn activate(&self) {}
@@ -121,7 +120,7 @@ pub trait Page: WindowProc {
 
     /// The control that should have the keyboard focus when the page is shown.
     fn focus_target(&self) -> HWND {
-        std::ptr::null_mut()
+        self.list().map_or(std::ptr::null_mut(), |list| list.table().hwnd())
     }
 
     /// A manual refresh (toolbar button, F5).
@@ -132,10 +131,14 @@ pub trait Page: WindowProc {
     /// New fonts and sizes; `old_dpi` is what the page was laid out for.
     fn apply_dpi(&self, _old_dpi: u32, _new_dpi: u32) {}
 
-    /// Select a process (Go to details). Returns false when it is not listed yet.
-    fn focus_process(&self, _pid: u32) -> bool {
-        false
-    }
+    fn focus_process(&self, _target: details::ProcessTarget) {}
+}
+
+pub trait PageList {
+    fn table(&self) -> &Table;
+    fn set_filter(&self, text: &str);
+    /// Rows shown and rows available, only while filtering.
+    fn results(&self) -> Option<(usize, usize)>;
 }
 
 /// Messages every page handles the same way. Returns `None` for the rest.
@@ -218,8 +221,40 @@ pub trait GridModel: 'static {
     fn sort_key(row: &Self::Row, column: usize) -> SortKey<'_>;
     /// `filter` is non-empty and already folded with [`fold_case`].
     fn matches(row: &Self::Row, filter: &str) -> bool;
+    fn status(row: &Self::Row) -> &str;
+    fn pid(_row: &Self::Row) -> Option<u32> {
+        None
+    }
     /// An identity that survives refreshes, used to keep the selection.
     fn key(row: &Self::Row) -> u64;
+}
+
+/// Parse once per refresh. A plain number still matches anywhere, including in a name.
+enum Filter<'a> {
+    Text(&'a str),
+    Status(&'a str),
+    Pid(Option<u32>),
+}
+
+impl<'a> Filter<'a> {
+    fn parse(folded: &'a str) -> Self {
+        if let Some(status) = folded.strip_prefix("STATUS:") {
+            Self::Status(status.trim_start())
+        } else if let Some(pid) = folded.strip_prefix("PID:") {
+            let digits = pid.trim_start();
+            Self::Pid(if digits.bytes().all(|b| b.is_ascii_digit()) { digits.parse().ok() } else { None })
+        } else {
+            Self::Text(folded)
+        }
+    }
+
+    fn matches<M: GridModel>(&self, row: &M::Row) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty() || M::matches(row, text) || M::status(row).eq_ignore_ascii_case(text),
+            Self::Status(status) => has(M::status(row), status),
+            Self::Pid(pid) => pid.is_some() && M::pid(row) == *pid,
+        }
+    }
 }
 
 /// What a row is sorted by. Read once per row before sorting: the sampler thread may still be
@@ -278,7 +313,26 @@ pub struct Grid<M: GridModel> {
     pub table: Rc<Table>,
     view: RefCell<GridView<M>>,
     filter: RefCell<String>,
+    results: Cell<Option<(usize, usize)>>,
     settings_key: &'static str,
+}
+
+impl<M: GridModel> PageList for Grid<M> {
+    fn table(&self) -> &Table {
+        &self.table
+    }
+
+    fn set_filter(&self, text: &str) {
+        let folded = fold_case(text.trim());
+        if *self.filter.borrow() != folded {
+            *self.filter.borrow_mut() = folded;
+            self.rebuild();
+        }
+    }
+
+    fn results(&self) -> Option<(usize, usize)> {
+        self.results.get()
+    }
 }
 
 impl<M: GridModel> Grid<M> {
@@ -288,7 +342,13 @@ impl<M: GridModel> Grid<M> {
         if let Some(sort) = saved {
             table.set_sort(&sort.column, sort.descending);
         }
-        Grid { table, view: RefCell::new(GridView { rows: Rc::new(Vec::new()), order: Vec::new() }), filter: RefCell::new(String::new()), settings_key }
+        Grid {
+            table,
+            view: RefCell::new(GridView { rows: Rc::new(Vec::new()), order: Vec::new() }),
+            filter: RefCell::new(String::new()),
+            results: Cell::new(None),
+            settings_key,
+        }
     }
 
     pub fn set_rows(&self, rows: Rc<Vec<M::Row>>) {
@@ -310,7 +370,19 @@ impl<M: GridModel> Grid<M> {
             let filter = self.filter.borrow();
             let GridView { rows, order } = &mut *view;
             order.clear();
-            order.extend((0..rows.len()).filter(|index| filter.is_empty() || M::matches(&rows[*index], &filter)));
+            if filter.is_empty() {
+                order.extend(0..rows.len());
+            } else {
+                let search = Filter::parse(&filter);
+                order.extend((0..rows.len()).filter(|index| search.matches::<M>(&rows[*index])));
+            }
+            let results = (!filter.is_empty()).then_some((order.len(), rows.len()));
+            if self.results.replace(results) != results {
+                invalidate(app().main_hwnd());
+            }
+            if order.len() < 2 {
+                return;
+            }
             let (column, descending) = (self.table.sort_column(), self.table.sort_descending());
             let keys: Vec<SortKey> = rows.iter().map(|row| M::sort_key(row, column)).collect();
             // Stable, so equal rows keep the order the system listed them in.
@@ -319,17 +391,7 @@ impl<M: GridModel> Grid<M> {
                 if descending { ordering.reverse() } else { ordering }
             });
         });
-        self.table.refresh(&*self.view.borrow(), &keys);
-    }
-
-    /// Sets the search text; rows that do not contain it (case-insensitively) are hidden.
-    pub fn set_filter(&self, text: &str) {
-        let folded = fold_case(text.trim());
-        if *self.filter.borrow() == folded {
-            return;
-        }
-        *self.filter.borrow_mut() = folded;
-        self.rebuild();
+        self.table.refresh(&*self.view.borrow(), keys);
     }
 
     pub fn rows(&self) -> Rc<Vec<M::Row>> {
@@ -425,6 +487,46 @@ mod tests {
         }
         assert_eq!(PageKind::from_name("startup APPS"), Some(PageKind::Startup));
         assert_eq!(PageKind::from_name("Nope"), None);
+    }
+
+    #[test]
+    fn service_filter_distinguishes_exact_ids_from_text_and_blank_cells() {
+        let mut row = ftm_core::services::ServiceRow {
+            name: "Agent".into(),
+            display_name: "Agent".into(),
+            description: "Stopped items".into(),
+            status: "Running",
+            pid: 1234,
+            group: "Network".into(),
+        };
+        let matches = |row: &_, query: &str| Filter::parse(&fold_case(query.trim())).matches::<services::ServicesModel>(row);
+        for query in ["23", " NeTwOrk ", "pid:1234", "PID: 001234", "running", "stopped", "Status: run"] {
+            assert!(matches(&row, query), "{query}");
+        }
+        for query in ["pid:23", "pid:", "pid:+1234", "pid:invalid", "pid:4294967296", "status:stopped"] {
+            assert!(!matches(&row, query), "{query}");
+        }
+        row.pid = 0;
+        row.status = "Stopped";
+        assert!(matches(&row, "status:stopped"));
+        assert!(!matches(&row, "0"));
+        assert!(!matches(&row, "pid:0"));
+    }
+
+    #[test]
+    fn session_numbers_are_not_process_ids() {
+        let row = ftm_core::users::UserSessionRow {
+            user_name: "user".into(), session_id: 43, state: "Active", process_count: 12, cpu_percent: 0.0, memory: 0,
+        };
+        let matches = |query| Filter::parse(query).matches::<users::UsersModel>(&row);
+        assert!(matches("43"));
+        assert!(matches("ACTIVE"));
+        assert!(!matches("ACT"));
+        assert!(matches("STATUS:ACT"));
+        assert!(matches("STATUS:ACTIVE"));
+        assert!(!matches("PID:43"));
+        assert!(!matches("PID:"));
+        assert!(!matches("STATUS:USER"));
     }
 
     #[test]

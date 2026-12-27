@@ -128,13 +128,22 @@ impl GridModel for DetailsModel {
 
     fn matches(row: &ProcRow, filter: &str) -> bool {
         let identity = &row.identity;
-        has(row.name(), filter)
+        identity.name_key.contains(filter)
             || number_contains(row.pid as u64, filter)
             || identity.user().is_some_and(|user| has(user, filter))
             || has(identity.description(), filter)
             || has(identity.company(), filter)
+            || identity.architecture().eq_ignore_ascii_case(filter)
             || has(identity.command_line(), filter)
             || identity.path().is_some_and(|path| has(path, filter))
+    }
+
+    fn status(row: &ProcRow) -> &str {
+        row.status.as_str()
+    }
+
+    fn pid(row: &ProcRow) -> Option<u32> {
+        Some(row.pid)
     }
 
     fn key(row: &ProcRow) -> u64 {
@@ -153,7 +162,23 @@ pub struct DetailsPage {
     hwnd: Cell<HWND>,
     parts: OnceCell<Parts>,
     /// A process to select once it is listed (Go to details).
-    pending_focus: Cell<Option<u32>>,
+    pending_focus: Cell<Option<ProcessTarget>>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ProcessTarget {
+    Process { pid: u32, create_time: i64 },
+    /// The service manager gives only a PID. Reject processes born after that listing.
+    Service { pid: u32, listed_at: i64 },
+}
+
+impl ProcessTarget {
+    fn matches(self, pid: u32, create_time: i64) -> bool {
+        match self {
+            Self::Process { pid: expected, create_time: born } => pid == expected && create_time == born,
+            Self::Service { pid: expected, listed_at } => pid == expected && create_time <= listed_at,
+        }
+    }
 }
 
 impl DetailsPage {
@@ -310,10 +335,10 @@ impl DetailsPage {
     }
 
     fn try_pending_focus(&self) {
-        if let (Some(pid), Some(grid)) = (self.pending_focus.get(), self.grid()) {
-            if grid.select_where(|row| row.pid == pid) {
-                self.pending_focus.set(None);
-            }
+        if let (Some(target), Some(grid)) = (self.pending_focus.get(), self.grid())
+            && grid.select_where(|row| target.matches(row.pid, row.create_time))
+        {
+            self.pending_focus.set(None);
         }
     }
 }
@@ -362,10 +387,8 @@ impl Page for DetailsPage {
         PageKind::Details
     }
 
-    fn apply_search(&self, text: &str) {
-        if let Some(grid) = self.grid() {
-            grid.set_filter(text);
-        }
+    fn list(&self) -> Option<&dyn super::PageList> {
+        self.grid().map(|grid| grid as &dyn super::PageList)
     }
 
     fn activate(&self) {
@@ -385,8 +408,10 @@ impl Page for DetailsPage {
             Change::Resolved => grid.rebuild(),
             _ => return,
         }
-        self.try_pending_focus();
-        if change == Change::Processes {
+        if change == Change::Processes && self.pending_focus.get().is_some() {
+            if grid.table.first_selected().is_none() {
+                self.try_pending_focus();
+            }
             // Not in the newest list: it has ended. Waiting on would select the next process to get
             // its PID, whenever that is and whatever the user is doing then.
             self.pending_focus.set(None);
@@ -395,10 +420,6 @@ impl Page for DetailsPage {
 
     fn refresh(&self) {
         app().window().request_refresh();
-    }
-
-    fn focus_target(&self) -> HWND {
-        self.parts.get().map_or(std::ptr::null_mut(), |parts| parts.grid.table.hwnd())
     }
 
     fn apply_theme(&self) {
@@ -416,9 +437,33 @@ impl Page for DetailsPage {
         }
     }
 
-    fn focus_process(&self, pid: u32) -> bool {
-        self.pending_focus.set(Some(pid));
+    fn deactivate(&self) {
+        self.pending_focus.set(None);
+    }
+
+    fn focus_process(&self, target: ProcessTarget) {
+        self.pending_focus.set(Some(target));
         self.try_pending_focus();
-        self.pending_focus.get().is_none()
+        if self.pending_focus.get().is_some() && let Some(grid) = self.grid() {
+            grid.table.clear_selection();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_to_details_does_not_follow_a_reused_process_id() {
+        let process = ProcessTarget::Process { pid: 24, create_time: 108 };
+        assert!(process.matches(24, 108));
+        assert!(!process.matches(24, 109));
+        assert!(!process.matches(25, 108));
+        let service = ProcessTarget::Service { pid: 24, listed_at: 110 };
+        assert!(service.matches(24, 108));
+        assert!(service.matches(24, 110));
+        assert!(!service.matches(24, 111));
+        assert!(!service.matches(25, 108));
     }
 }

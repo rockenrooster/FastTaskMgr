@@ -4,7 +4,15 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
-- Add upcoming user-visible changes here before tagging a release.
+### Added
+- Search shows how many rows match. Use `pid:1234` for an exact process ID on Processes, Details or Services. Use `status:suspended`, `status:disabled` or another status on any list.
+- Ctrl+F selects the current search. Enter moves to the first match. Esc clears the search from the box or the list and keeps the selected item in view.
+### Changed
+- Large selections take less time to keep in place as a list updates. Searches in names and paths with accented or non-Latin letters also take less work.
+- Search now includes service PIDs and groups, session numbers on Users and the architecture on Details.
+### Fixed
+- “Go to details” clears the previous selection if the requested process has gone. It checks the start time so a new owner of the same PID is not selected.
+- When Windows cannot confirm a process's start time, FastTaskMgr stops before ending the process or changing its priority, affinity or efficiency mode.
 
 ## 0.2.0.11 - 2026-12-23
 

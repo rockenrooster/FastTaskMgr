@@ -33,7 +33,7 @@ use super::gdi::{fill, fit_count, text_cell, wide_width};
 use super::theme::{ControlStyle, style_control};
 use super::win::{client_size, create_control, send, set_font, x_of, y_of};
 use crate::app::app;
-use ftm_core::win::{fold_case, from_wide_ptr, to_wide};
+use ftm_core::win::{fold_case, from_wide_ptr, starts_with_folded, to_wide};
 
 /// Sent by the list's own window procedure to itself.
 const WM_RESTORE_SCROLL: u32 = WM_APP + 100;
@@ -222,7 +222,7 @@ impl Table {
 
     /// Shows the source's current rows: keeps the selection on the same items and the
     /// horizontal scroll where the user left it, and repaints only what changed.
-    pub fn refresh(&self, source: &dyn TableSource, selected_keys: &[u64]) {
+    pub fn refresh(&self, source: &dyn TableSource, selected_keys: Vec<u64>) {
         let count = source.row_count();
         let horizontal_scroll = self.user_horizontal_scroll.get();
         // WM_SETREDRAW is not used to hold the control's own painting back: switching it on
@@ -238,9 +238,9 @@ impl Table {
     }
 
     /// Puts the selection back on the same items. Returns the rows that gained or lost it.
-    fn restore_selection(&self, source: &dyn TableSource, selected_keys: &[u64]) -> Vec<usize> {
+    fn restore_selection(&self, source: &dyn TableSource, selected_keys: Vec<u64>) -> Vec<usize> {
         let before = self.selected_rows();
-        let after: Vec<usize> = if selected_keys.is_empty() { Vec::new() } else { (0..source.row_count()).filter(|row| selected_keys.contains(&source.key(*row))).collect() };
+        let after = selected_positions(source, selected_keys);
         let settled = self.clicked.get().is_none_or(|at| at.elapsed() > Duration::from_millis(unsafe { GetDoubleClickTime() } as u64 + 100));
         // Touch the native selection only when it moved; each change invalidates rows.
         if before == after {
@@ -281,11 +281,22 @@ impl Table {
         send(self.hwnd, LVM_SETITEMSTATE, row, &item as *const LVITEMW as isize);
     }
 
+    /// Forget the previous target even when a requested process no longer exists.
+    pub fn clear_selection(&self) {
+        self.set_item_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        send(self.hwnd, LVM_SETSELECTIONMARK, 0, -1);
+        self.focus_due.set(false);
+    }
+
     /// Selects one row and scrolls it into view.
     pub fn select_row(&self, row: usize) {
-        self.set_item_state(usize::MAX, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        self.clear_selection();
         self.set_item_state(row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         send(self.hwnd, LVM_SETSELECTIONMARK, 0, row as isize);
+        self.reveal(row);
+    }
+
+    pub fn reveal(&self, row: usize) {
         send(self.hwnd, LVM_ENSUREVISIBLE, row, 0);
         self.user_horizontal_scroll.set(self.horizontal_scroll());
     }
@@ -563,6 +574,20 @@ impl Table {
     }
 }
 
+/// Match in display order. For a large selection, sort the saved keys once instead of
+/// scanning the entire selection again for each row on every tick.
+fn selected_positions(source: &dyn TableSource, mut selected_keys: Vec<u64>) -> Vec<usize> {
+    let rows = 0..source.row_count();
+    match selected_keys.len() {
+        0 => Vec::new(),
+        1..=16 => rows.filter(|row| selected_keys.contains(&source.key(*row))).collect(),
+        _ => {
+            selected_keys.sort_unstable();
+            rows.filter(|row| selected_keys.binary_search(&source.key(*row)).is_ok()).collect()
+        }
+    }
+}
+
 /// The first row from `start` on, and then from the top, whose first cell starts with `typed`.
 fn find_row(source: &dyn TableSource, start: usize, typed: &str) -> Option<usize> {
     let (typed, count) = (fold_case(typed), source.row_count());
@@ -570,7 +595,7 @@ fn find_row(source: &dyn TableSource, start: usize, typed: &str) -> Option<usize
     (0..count).filter(|_| !typed.is_empty()).map(|offset| (start + offset) % count).find(|row| {
         text.clear();
         source.cell(*row, 0, &mut text);
-        fold_case(&text).starts_with(&typed)
+        starts_with_folded(&text, &typed)
     })
 }
 
@@ -668,6 +693,16 @@ mod tests {
 
         fn key(&self, row: usize) -> u64 {
             row as u64
+        }
+    }
+
+    #[test]
+    fn restored_selection_keeps_display_order_and_drops_missing_rows() {
+        let names = Names(&["row"; 100]);
+        for size in [0, 1, 2, 16, 17, 64, 100, 104] {
+            let keys: Vec<u64> = (0..size).map(|i| (i * 37) % 107).rev().collect();
+            let expected: Vec<_> = (0..names.row_count()).filter(|i| keys.contains(&names.key(*i))).collect();
+            assert_eq!(selected_positions(&names, keys), expected, "{size} keys");
         }
     }
 

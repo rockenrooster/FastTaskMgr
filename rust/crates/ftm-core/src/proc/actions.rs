@@ -40,15 +40,20 @@ fn open_sampled(access: u32, pid: u32, expected_create_time: i64) -> Result<Hand
         return Err(if error.code == ERROR_INVALID_PARAMETER { gone() } else { error });
     }
 
-    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
-    let [creation, exit, kernel, user] = &mut times;
-    if expected_create_time != 0 && unsafe { GetProcessTimes(process.raw(), creation, exit, kernel, user) } != 0 {
-        let create_time = ((creation.dwHighDateTime as i64) << 32) | creation.dwLowDateTime as i64;
-        if create_time != expected_create_time {
-            return Err(gone());
-        }
+    if expected_create_time != 0 && creation_time(&process)? != expected_create_time {
+        return Err(gone());
     }
     Ok(process)
+}
+
+fn creation_time(process: &Handle) -> Result<i64> {
+    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [creation, exit, kernel, user] = &mut times;
+    if unsafe { GetProcessTimes(process.raw(), creation, exit, kernel, user) } == 0 {
+        // A failed query proves neither that the process is gone nor that it is safe to change.
+        return Err(Error::msg("Could not verify which process owns this ID."));
+    }
+    Ok(((creation.dwHighDateTime as i64) << 32) | creation.dwLowDateTime as i64)
 }
 
 /// Ends the process only if it is still the one that was sampled. A target that has already
@@ -268,6 +273,12 @@ mod tests {
         assert!(is_critical("LSASS"));
         assert!(is_critical("csrss"));
         assert!(!is_critical("notepad"));
+    }
+
+    #[test]
+    fn failed_identity_check_is_not_an_exited_process() {
+        let error = creation_time(&Handle::invalid()).expect_err("an unreadable start time must stop the action");
+        assert_ne!(error.code, ERROR_INVALID_PARAMETER);
     }
 
     #[test]

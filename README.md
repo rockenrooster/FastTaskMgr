@@ -54,6 +54,16 @@ app to run as administrator). Uninstalling hands the shortcut back to Windows.
 - Dark mode throughout (title bar, menus, scroll bars, lists), sharp at every display scale.
 - Signed updates from GitHub Releases.
 
+## Searching a list
+
+Press **Ctrl+F** to search or replace the current search. **Enter** selects the first match. **Esc** clears the
+search from the box or the list and keeps your selection in view.
+
+- Plain text matches part of a name or another field. On Services you can also search by group, and on Users by session number.
+- `pid:1234` matches that exact process ID on Processes, Details and Services. A plain `1234` can also match `12345`.
+- `status:` searches just the Status column. Try `status:suspended` on Processes, `status:disabled` on Startup apps or
+  `status:pending` on Services.
+
 ## Background cores
 
 A heavy build can make the whole desktop stutter, even at idle priority: what runs short is not cores but memory

@@ -3,7 +3,8 @@
 use std::cell::{Cell, OnceCell};
 use std::rc::{Rc, Weak};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, MB_ICONERROR, MB_OK, SetTimer, WM_COMMAND, WM_CONTEXTMENU, WM_NOTIFY, WM_SIZE, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT};
 
 use ftm_core::format;
@@ -11,7 +12,7 @@ use ftm_core::services::{self, ServiceRow};
 use ftm_core::settings::UpdateSpeed;
 use ftm_core::win::shell;
 
-use super::{Change, Grid, GridEvent, GridModel, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page};
+use super::{Change, Grid, GridEvent, GridModel, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page, number_contains};
 use crate::app::{SERVICE_ACTIONS, app, run_task};
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::menu::{Menu, context_position};
@@ -68,7 +69,20 @@ impl GridModel for ServicesModel {
     }
 
     fn matches(row: &ServiceRow, filter: &str) -> bool {
-        has(&row.name, filter) || has(&row.display_name, filter) || has(&row.description, filter) || has(row.status, filter)
+        has(&row.name, filter)
+            || Self::pid(row).is_some_and(|pid| number_contains(pid as u64, filter))
+            || has(&row.display_name, filter)
+            || has(&row.description, filter)
+            || has(row.status, filter)
+            || has(&row.group, filter)
+    }
+
+    fn status(row: &ServiceRow) -> &str {
+        row.status
+    }
+
+    fn pid(row: &ServiceRow) -> Option<u32> {
+        (row.pid != 0).then_some(row.pid)
     }
 
     fn key(row: &ServiceRow) -> u64 {
@@ -93,6 +107,7 @@ pub struct ServicesPage {
     hwnd: Cell<HWND>,
     parts: OnceCell<Parts>,
     loading: Cell<bool>,
+    listed_at: Cell<i64>,
     reload: Cell<bool>,
     active: Cell<bool>,
     suspended: Cell<bool>,
@@ -105,6 +120,7 @@ impl ServicesPage {
             hwnd: Cell::new(std::ptr::null_mut()),
             parts: OnceCell::new(),
             loading: Cell::new(false),
+            listed_at: Cell::new(0),
             reload: Cell::new(false),
             active: Cell::new(false),
             suspended: Cell::new(false),
@@ -151,8 +167,13 @@ impl ServicesPage {
         let repository = app().services.clone();
         let me = self.me.clone();
         let started = run_task(
-            move || repository.lock().map(|mut repository| repository.list()).unwrap_or_default(),
-            move |rows| {
+            move || {
+                let mut now = FILETIME::default();
+                unsafe { GetSystemTimeAsFileTime(&mut now) };
+                let listed_at = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+                (listed_at, repository.lock().map(|mut repository| repository.list()).unwrap_or_default())
+            },
+            move |(listed_at, rows)| {
                 let Some(page) = me.upgrade() else {
                     return;
                 };
@@ -162,6 +183,7 @@ impl ServicesPage {
                     unsafe { SetTimer(page.hwnd.get(), TIMER_PENDING, 1000, None) };
                 }
                 if let Some(grid) = page.grid() {
+                    page.listed_at.set(listed_at);
                     crate::dev::time("services_list", || grid.set_rows(Rc::new(rows)));
                 }
                 if page.reload.replace(false) {
@@ -234,6 +256,7 @@ impl ServicesPage {
         let selected = grid.first_selected();
         let has_selection = selected.is_some();
         let (status, pid) = selected.as_ref().map_or(("", 0), |(rows, index)| (rows[*index].status, rows[*index].pid));
+        let listed_at = self.listed_at.get(); // another list can arrive while the menu is open
         let is_running = matches!(status, "Running" | "Paused");
         let menu = Menu::new();
         menu.item(MENU_START, "Start", status == "Stopped")
@@ -248,7 +271,7 @@ impl ServicesPage {
             MENU_START => self.act(Action::Start),
             MENU_STOP => self.act(Action::Stop),
             MENU_RESTART => self.act(Action::Restart),
-            MENU_DETAILS if pid > 0 => app().window().go_to_details(pid),
+            MENU_DETAILS if pid > 0 => app().window().go_to_details(super::details::ProcessTarget::Service { pid, listed_at }),
             MENU_SEARCH_ONLINE => self.command(ID_SEARCH_ONLINE),
             _ => {}
         }
@@ -305,10 +328,8 @@ impl Page for ServicesPage {
         PageKind::Services
     }
 
-    fn apply_search(&self, text: &str) {
-        if let Some(grid) = self.grid() {
-            grid.set_filter(text);
-        }
+    fn list(&self) -> Option<&dyn super::PageList> {
+        self.grid().map(|grid| grid as &dyn super::PageList)
     }
 
     fn activate(&self) {
@@ -340,10 +361,6 @@ impl Page for ServicesPage {
 
     fn refresh(&self) {
         self.load();
-    }
-
-    fn focus_target(&self) -> HWND {
-        self.parts.get().map_or(std::ptr::null_mut(), |parts| parts.grid.table.hwnd())
     }
 
     fn apply_theme(&self) {

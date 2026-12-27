@@ -27,8 +27,13 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+#if Ver >= EncodeVer(6, 3, 0)
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+#else
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
+#endif
 CloseApplications=yes
 CloseApplicationsFilter={#ExeName}
 RestartApplications=no

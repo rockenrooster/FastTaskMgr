@@ -42,4 +42,7 @@ jobs:
       - name: Test
         shell: pwsh
         working-directory: rust
+        env:
+          # The runner builds once. It never reuses incremental compiler state.
+          CARGO_INCREMENTAL: "0"
         run: cargo test --locked --workspace --no-fail-fast

@@ -216,11 +216,23 @@ pub fn cmp_ignore_case(left: &str, right: &str) -> Ordering {
     left.chars().map(fold).cmp(right.chars().map(fold))
 }
 
+/// Prefix search for type-to-select. Stop folding at the first mismatch.
+pub fn starts_with_folded(text: &str, prefix_folded: &str) -> bool {
+    let mut text = text.chars().map(fold);
+    prefix_folded.chars().all(|wanted| text.next() == Some(wanted))
+}
+
 /// Case-insensitive substring test. `needle_folded` must already be passed through
 /// [`fold_case`], so a filter typed once is folded once rather than per row.
 pub fn contains_folded(haystack: &str, needle_folded: &str) -> bool {
     if needle_folded.is_empty() {
         return true;
+    }
+
+    // A pasted command line can have thousands of identical characters. Use the standard
+    // substring search for long filters to avoid comparing the same prefix at every position.
+    if needle_folded.len() > 32 {
+        return fold_case(haystack).contains(needle_folded);
     }
 
     if haystack.is_ascii() {
@@ -235,9 +247,17 @@ pub fn contains_folded(haystack: &str, needle_folded: &str) -> bool {
             .any(|window| window.iter().zip(needle).all(|(a, b)| a.to_ascii_uppercase() == *b));
     }
 
-    let hay: Vec<char> = haystack.chars().map(fold).collect();
-    let needle: Vec<char> = needle_folded.chars().collect();
-    needle.len() <= hay.len() && hay.windows(needle.len()).any(|window| window == needle.as_slice())
+    // A single character can change UTF-8 length when folded (e.g. long s to S).
+    // Work at character boundaries, without allocating two character arrays per cell.
+    let mut needle = needle_folded.chars();
+    let first = needle.next().unwrap(); // non-empty
+    let mut text = haystack.chars();
+    while let Some(c) = text.next() {
+        if fold(c) == first && starts_with_folded(text.as_str(), needle.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bounds-checked little-endian field readers for buffers that come from the kernel,
@@ -284,6 +304,21 @@ mod tests {
         assert!(contains_folded("Ünïcode Name", &fold_case("ÜNÏ")));
         assert!(!contains_folded("short", &fold_case("much longer")));
         assert!(contains_folded("anything", ""));
+    }
+
+    #[test]
+    fn searches_agree_with_folding_the_whole_string() {
+        let long = "ſ".repeat(32768) + "é";
+        assert!(contains_folded(&long, &("S".repeat(16384) + "É")));
+        assert!(!contains_folded(&long, &("S".repeat(16384) + "X")));
+        for text in ["", "Office", "À suivre", "ſtart", "Straße", "aAaÅ", "漢字 🐦", "ıéİ", "abcabcabc", "ȿ"] {
+            let folded = fold_case(text);
+            for term in ["", "I", "iÉ", "OFF", "office", "office2", "aA", "aaå", "à", "S", "start", "SS", "ßE", "字 🐦", "abcabc", "Ȿ"] {
+                let needle = fold_case(term);
+                assert_eq!(contains_folded(text, &needle), folded.contains(&needle), "{text} / {term}");
+                assert_eq!(starts_with_folded(text, &needle), folded.starts_with(&needle), "{text} / {term}");
+            }
+        }
     }
 
     #[test]

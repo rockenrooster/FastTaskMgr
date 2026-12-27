@@ -10,7 +10,7 @@ use ftm_core::format;
 use ftm_core::proc::SampleOptions;
 use ftm_core::users::{self, UserSessionRow};
 
-use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page};
+use super::{Change, Grid, GridEvent, GridModel, Needs, Page, PageKind, SortKey, Toolbar, common_message, has, layout_table_page, number_contains};
 use crate::app::{app, run_task};
 use crate::ui::button::{self, ButtonKind};
 use crate::ui::table::{Column, column, column_desc};
@@ -53,7 +53,11 @@ impl GridModel for UsersModel {
     }
 
     fn matches(row: &UserSessionRow, filter: &str) -> bool {
-        has(&row.user_name, filter)
+        has(&row.user_name, filter) || number_contains(row.session_id as u64, filter)
+    }
+
+    fn status(row: &UserSessionRow) -> &str {
+        row.state
     }
 
     fn key(row: &UserSessionRow) -> u64 {
@@ -153,10 +157,8 @@ impl Page for UsersPage {
         PageKind::Users
     }
 
-    fn apply_search(&self, text: &str) {
-        if let Some(grid) = self.grid() {
-            grid.set_filter(text);
-        }
+    fn list(&self) -> Option<&dyn super::PageList> {
+        self.grid().map(|grid| grid as &dyn super::PageList)
     }
 
     fn activate(&self) {
@@ -181,10 +183,6 @@ impl Page for UsersPage {
 
     fn refresh(&self) {
         app().window().request_refresh();
-    }
-
-    fn focus_target(&self) -> HWND {
-        self.parts.get().map_or(std::ptr::null_mut(), |parts| parts.grid.table.hwnd())
     }
 
     fn apply_theme(&self) {

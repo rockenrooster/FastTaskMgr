@@ -17,9 +17,9 @@ use windows_sys::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSet
 use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETMARGINS};
+use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETMARGINS, EM_SETSEL};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_F, VK_F5};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_F, VK_F5, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, PBT_POWERSETTINGCHANGE, WINEVENT_OUTOFCONTEXT, WM_POWERBROADCAST, CW_USEDEFAULT, DestroyWindow, ENDSESSION_CLOSEAPP, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, GetForegroundWindow, GetWindowRect,
     HICON, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, KillTimer, MINMAXINFO, MSG, PostQuitMessage, RegisterWindowMessageW,
@@ -194,7 +194,6 @@ impl MainWindow {
 
         let search = create_control(w!("EDIT"), "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32, 0, hwnd, ID_SEARCH);
         set_font(search, app().metrics.get().font);
-        send(search, EM_SETCUEBANNER, 1, to_wide("Search").as_ptr() as isize);
         send(search, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
         window.search.set(search);
 
@@ -291,6 +290,13 @@ impl MainWindow {
             button::set_checked(*button, index == kind.index());
         }
         self.layout();
+        let hint = match kind {
+            PageKind::Processes | PageKind::Details | PageKind::Services => "Search (Ctrl+F)   Try pid:1234 or status:running",
+            PageKind::Startup => "Search (Ctrl+F)   Try status:disabled",
+            PageKind::Users => "Search (Ctrl+F)   Try status:active",
+            _ => "",
+        };
+        send(self.search.get(), EM_SETCUEBANNER, 1, to_wide(hint).as_ptr() as isize);
         win::set_text(self.search.get(), "");
         self.update_stalled();
         invalidate(self.hwnd());
@@ -328,10 +334,10 @@ impl MainWindow {
         self.rows_time.get().is_some_and(|time| time.elapsed() < Duration::from_millis(interval * 2))
     }
 
-    pub fn go_to_details(&self, pid: u32) {
+    pub fn go_to_details(&self, target: pages::details::ProcessTarget) {
         self.show_page(PageKind::Details);
         if let Some(page) = self.current_page() {
-            page.focus_process(pid);
+            page.focus_process(target);
         }
     }
 
@@ -694,7 +700,7 @@ impl MainWindow {
     }
 
     fn uses_search(&self) -> bool {
-        self.current_page().is_some_and(|page| page.uses_search())
+        self.current_page().is_some_and(|page| page.list().is_some())
     }
 
     fn layout(&self) {
@@ -725,7 +731,10 @@ impl MainWindow {
         let metrics = app.metrics.get();
         let name = self.current.get().map_or("", PageKind::name);
         let title = if self.stalled.get() { &format!("{name} (not updating)") } else { name };
-        let uses_search = self.uses_search();
+        let page = self.current_page();
+        let list = page.as_ref().and_then(|page| page.list());
+        let results = list.and_then(|list| list.results());
+        let uses_search = list.is_some();
         let frame = self.search_frame();
         let search_focused = self.search_focused.get();
         let (width, _) = client_size(hwnd);
@@ -741,7 +750,14 @@ impl MainWindow {
 
             let title_left = metrics.px(NAV_WIDTH) + metrics.px(13);
             let title_right = if uses_search { frame.left - metrics.px(8) } else { width - metrics.px(10) };
-            surface.draw_text(&rect(title_left, 0, title_right, metrics.px(HEADER_HEIGHT)), title, metrics.title, theme.fore, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+            let title_bottom = metrics.px(if results.is_some() { 36 } else { HEADER_HEIGHT });
+            surface.draw_text(&rect(title_left, 0, title_right, title_bottom), title, metrics.title, theme.fore, flags);
+            if let Some((shown, total)) = results {
+                let summary = if shown == 0 { "No matches".to_string() } else { format!("{shown} of {total} shown") };
+                let bounds = rect(title_left, metrics.px(33), title_right, metrics.px(HEADER_HEIGHT - 5));
+                surface.draw_text(&bounds, &summary, metrics.font, theme.dim, flags);
+            }
 
             if uses_search {
                 surface.fill(&frame, theme.panel);
@@ -904,12 +920,30 @@ impl MainWindow {
             }
             return true;
         }
-        if key == VK_F && win::ctrl_down() && self.uses_search() {
-            unsafe { SetFocus(self.search.get()) };
+        if !matches!(key, VK_F | VK_ESCAPE | VK_RETURN) {
+            return false;
+        }
+        let Some(page) = self.current_page() else { return false };
+        let Some(list) = page.list() else { return false };
+        let search = self.search.get();
+        if key == VK_F && win::ctrl_down() {
+            unsafe { SetFocus(search) };
+            send(search, EM_SETSEL, 0, -1);
             return true;
         }
-        if key == VK_ESCAPE && msg.hwnd == self.search.get() {
-            win::set_text(self.search.get(), "");
+        if key == VK_ESCAPE && (msg.hwnd == search || (msg.hwnd == list.table().hwnd() && list.results().is_some())) {
+            win::set_text(search, "");
+            // The same process can be hundreds of rows away in the unfiltered list.
+            if let Some(row) = list.table().first_selected() {
+                list.table().reveal(row);
+            }
+            return true;
+        }
+        if key == VK_RETURN && msg.hwnd == search {
+            if list.results().is_some_and(|(shown, _)| shown > 0) {
+                list.table().select_row(0);
+                unsafe { SetFocus(list.table().hwnd()) };
+            }
             return true;
         }
         false
@@ -927,8 +961,8 @@ impl MainWindow {
             match code {
                 EN_CHANGE => {
                     let text = win::get_text(self.search.get());
-                    if let Some(page) = self.current_page() {
-                        page.apply_search(&text);
+                    if let Some(page) = self.current_page() && let Some(list) = page.list() {
+                        list.set_filter(&text);
                     }
                 }
                 EN_SETFOCUS | EN_KILLFOCUS => {

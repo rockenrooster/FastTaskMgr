@@ -103,19 +103,27 @@ else {
     $newVersion = "$($matches[1]).$($matches[2]).$($matches[3]).$([int]$matches[4] + 1)"
 }
 
-# The executable's version resource and update checks read this file at build time.
-[System.IO.File]::WriteAllText($versionPath, "$newVersion`n")
+# Cargo watches this file. Rewriting it on an unchanged build forces a release relink.
+if ($newVersion -ne $current) {
+    [System.IO.File]::WriteAllText($versionPath, "$newVersion`n")
+}
 
 # Cargo and rustup read rust\.cargo\config.toml (static C runtime) and rust\rust-toolchain.toml
 # from the current folder, not from the manifest's.
 Push-Location $rustDir
 try {
     RunCargo build --release --locked -p ftm-app
+    # Honor Cargo's configuration, including a relative CARGO_TARGET_DIR.
+    $targetDir = (RunCargo metadata --format-version 1 --locked --no-deps | ConvertFrom-Json).target_directory
 }
 finally {
     Pop-Location
 }
-$builtExe = Join-Path $rustDir "target\release\FastTaskMgrRust.exe"
+$builtExe = Join-Path $targetDir "release\FastTaskMgrRust.exe"
+$builtVersion = (Get-Item -LiteralPath $builtExe).VersionInfo.FileVersion
+if ($builtVersion -ne $newVersion) {
+    throw "Expected FastTaskMgrRust.exe $newVersion, found $builtVersion at $builtExe."
+}
 
 # The exe must start on a clean Windows install, with no Visual C++ runtime DLLs.
 $exeText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtExe))
@@ -124,16 +132,16 @@ if ($exeText -match '(?i)vcruntime\d+\.dll|api-ms-win-crt-') {
 }
 
 # A GUI executable does not block the shell, so wait for the check explicitly.
-$check = Start-Process $builtExe -ArgumentList "--self-check" -NoNewWindow -Wait -PassThru
+$check = Start-Process $builtExe -ArgumentList "--self-check" -WindowStyle Hidden -Wait -PassThru
 if ($check.ExitCode -ne 0) {
     throw "FastTaskMgrRust.exe --self-check failed with exit code $($check.ExitCode)"
 }
 
 $publishDir = Join-Path $rustDir "target\publish"
 $artifactDir = Join-Path $PSScriptRoot "artifacts"
-Remove-Item $publishDir -Recurse -Force -ErrorAction SilentlyContinue
+# The installer names the one file it needs. Leave other files in this directory alone.
 New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
-Copy-Item $builtExe $publishDir
+Copy-Item -LiteralPath $builtExe -Destination $publishDir -Force
 
 $publishExe = Join-Path $publishDir "FastTaskMgrRust.exe"
 $artifactExe = Join-Path $artifactDir "FastTaskMgrRust.exe"
