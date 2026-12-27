@@ -4,6 +4,10 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
+- Add upcoming user-visible changes here before tagging a release.
+
+## 0.2.0.12 - 2026-12-26
+
 ### Added
 - Search shows how many rows match. Use `pid:1234` for an exact process ID on Processes, Details or Services. Use `status:suspended`, `status:disabled` or another status on any list.
 - Ctrl+F selects the current search. Enter moves to the first match. Esc clears the search from the box or the list and keeps the selected item in view.
