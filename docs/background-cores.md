@@ -293,6 +293,7 @@ For benchmark scripts (checked in PowerShell 5.1 and 7):
 - **Live**, like the existing affinity test: a `cmd` that starts another `cmd` later. Limit the parent and check that the
   child has the mask. Release and check both. A hand-set mask stays, and a recycled PID is never changed. Also: a child
   whose parent has ended, a child that gave itself all cores (left alone), and a refused program in the tree (released).
+  These tests run side by side, each with masks of its own; with fewer than 16 threads, as on GitHub, one at a time.
 - **Busy tree**: switch back and forth while a tree starts hundreds of processes a second. A job object around the tree
   lists what belongs to it; none of that may keep the old mask.
 - **As administrator**: limit a program that runs as the system, like a backup service, and create the task for "Start

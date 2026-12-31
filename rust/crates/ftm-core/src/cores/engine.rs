@@ -324,7 +324,7 @@ mod tests {
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::{Condvar, Mutex, PoisonError};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
@@ -333,30 +333,64 @@ mod tests {
 
     const NO_WINDOW: u32 = 0x0800_0000;
 
-    /// One test at a time: the engine changes everything that carries its masks.
-    static ENGINE: Mutex<()> = Mutex::new(());
+    /// The engine changes everything that carries its masks, so tests that run side by side each need
+    /// their own. They come with a place, which stands for two processors; a set bit is one that is
+    /// taken. A PC with few processors, such as GitHub's, has one place: one test at a time.
+    static TAKEN: Mutex<u32> = Mutex::new(0);
+    static LEFT: Condvar = Condvar::new();
+
+    fn take_place(places: usize) -> usize {
+        let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(place) = (0..places).find(|place| *taken >> place & 1 == 0) {
+                *taken |= 1 << place;
+                return place;
+            }
+            taken = LEFT.wait(taken).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn leave_place(place: usize) {
+        *TAKEN.lock().unwrap_or_else(PoisonError::into_inner) &= !(1 << place);
+        LEFT.notify_one();
+    }
+
+    /// The masks for a place: every other processor, and all of them, without the place's own.
+    fn masks_for(all: u64, processors: &[u64], places: usize, place: usize) -> Halves {
+        let every_other = processors.iter().step_by(2).sum::<u64>();
+        if places == 1 {
+            return Halves { all, background: every_other, away: all & !processors[0] };
+        }
+        let own = processors[2 * place] | processors[2 * place + 1];
+        Halves { all, background: every_other & !own, away: all & !own }
+    }
 
     /// A folder with a copy of cmd.exe to write rules about, and masks no other engine uses, so
     /// a copy of the app that is limiting programs on this PC is not disturbed.
     struct Lab {
         halves: Halves,
         folder: PathBuf,
-        _one_at_a_time: MutexGuard<'static, ()>,
+        place: usize,
     }
 
     impl Lab {
         fn open(name: &str) -> Lab {
-            let guard = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);
             let (_, all) = query_affinity_masks(std::process::id()).expect("own masks");
             // The tests may themselves run from a limited program.
             set_affinity(std::process::id(), 0, all).expect("all cores for the tests");
-            let first = 1 << all.trailing_zeros();
-            let halves = Halves { all, background: all & 0x5555_5555_5555_5555, away: all & !first };
+            let processors: Vec<u64> = (0..64).map(|index| 1 << index).filter(|processor| all & processor != 0).collect();
+            let places = if processors.len() < 16 { 1 } else { processors.len() / 2 };
+            let place = take_place(places);
             let folder = std::env::current_exe().expect("exe").with_file_name(format!("cores-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&folder).expect("folder");
-            let lab = Lab { halves, folder, _one_at_a_time: guard };
+            let lab = Lab { halves: masks_for(all, &processors, places, place), folder, place };
+            std::fs::create_dir_all(&lab.folder).expect("folder");
             lab.copy_cmd("agent.exe");
             lab
+        }
+
+        /// A program that waits for a minute. Only one can wait for the same signal.
+        fn waitfor(&self) -> String {
+            format!("waitfor /t 60 FastTaskMgrCores{}x{}", std::process::id(), self.place)
         }
 
         fn copy_cmd(&self, name: &str) -> String {
@@ -386,6 +420,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(50)); // its programs are still ending
             }
+            leave_place(self.place);
         }
     }
 
@@ -457,6 +492,21 @@ mod tests {
     const LASTING: &str = "ping -n 60 127.0.0.1";
 
     #[test]
+    fn tests_side_by_side_share_no_mask() {
+        for count in [4, 16, 24, 32, 64] {
+            let processors: Vec<u64> = (0..count).map(|index| 1 << index).collect();
+            let all = processors.iter().sum();
+            let places = if count < 16 { 1 } else { count / 2 };
+            let masks: Vec<u64> = (0..places).map(|place| masks_for(all, &processors, places, place)).flat_map(|halves| [halves.background, halves.away]).collect();
+            assert_eq!(masks.iter().collect::<HashSet<_>>().len(), 2 * places, "{count} processors");
+            // Nor one with the app: it limits programs to half the processors in a row, or to all but one.
+            let half = (1 << (count / 2)) - 1;
+            assert!(!masks.iter().any(|mask| [0, all, half, all & !half].contains(mask)), "{count} processors");
+            assert!(places == 1 || !masks.iter().any(|mask| mask.count_ones() + 1 == count as u32), "{count} processors");
+        }
+    }
+
+    #[test]
     fn a_limit_reaches_what_was_started_before_and_after_it() {
         let lab = Lab::open("reach");
         let mut agent = lab.agent();
@@ -467,7 +517,7 @@ mod tests {
         engine.pass(true);
         assert_eq!(read_mask(agent.pid()), Some(lab.halves.background));
         assert_eq!(read_mask(before), Some(lab.halves.background));
-        agent.run("start \"\" /b waitfor /t 60 FastTaskMgrCoresTest >nul 2>nul");
+        agent.run(&format!("start \"\" /b {} >nul 2>nul", lab.waitfor()));
         let after = agent.wait_for("waitfor.exe");
         assert_eq!(read_mask(after), Some(lab.halves.background));
         assert!(engine.count() >= 3);
@@ -497,7 +547,7 @@ mod tests {
         engine.set_away(true);
         assert_eq!(read_mask(here), Some(lab.halves.away));
         // And away.
-        agent.run("cmd /d /c start \"\" /b waitfor /t 60 FastTaskMgrCoresTest ^>nul");
+        agent.run(&format!("cmd /d /c start \"\" /b {} ^>nul", lab.waitfor()));
         let away = agent.wait_for("waitfor.exe");
         assert_eq!(read_mask(away), Some(lab.halves.away));
         engine.set_away(false);
@@ -513,7 +563,7 @@ mod tests {
         let mut engine = lab.engine();
         engine.pass(true);
         agent.run(&format!("start \"\" /b {LASTING} >nul"));
-        agent.run("start \"\" /b waitfor /t 60 FastTaskMgrCoresTest >nul 2>nul");
+        agent.run(&format!("start \"\" /b {} >nul 2>nul", lab.waitfor()));
         let (chosen, freed) = (agent.wait_for("ping.exe"), agent.wait_for("waitfor.exe"));
         let one_cpu = 1 << lab.halves.all.trailing_zeros();
         set_affinity(chosen, 0, one_cpu).expect("set by hand");
@@ -552,7 +602,7 @@ mod tests {
         engine.pass(true);
         // The program opened from the agent has a child, and an agent of its own.
         let inner = lab.folder.join("agent.exe");
-        agent.run(&format!("start \"\" /b \"{browser}\" /d /c \"start \"\" /b {LASTING} & \"{}\" /d /c waitfor /t 60 FastTaskMgrCoresTest\" ^>nul 2^>nul", inner.display()));
+        agent.run(&format!("start \"\" /b \"{browser}\" /d /c \"start \"\" /b {LASTING} & \"{}\" /d /c {}\" ^>nul 2^>nul", inner.display(), lab.waitfor()));
         let (browser, child, inner_child) = (agent.wait_for("browser.exe"), agent.wait_for("ping.exe"), agent.wait_for("waitfor.exe"));
         engine.in_front(agent.pid());
         assert_eq!(read_mask(agent.pid()), Some(lab.halves.background), "a listed program stays limited");

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
@@ -103,7 +104,7 @@ impl ServiceRepository {
             if ok == 0 && !more {
                 break;
             }
-            self.read_services(&manager, &buffer, returned as usize, &mut rows);
+            self.read_services(&buffer, returned as usize, &mut rows);
             if !more {
                 break;
             }
@@ -113,16 +114,17 @@ impl ServiceRepository {
         rows
     }
 
-    fn read_services(&mut self, manager: &ScHandle, buffer: &[u64], returned: usize, rows: &mut Vec<ServiceRow>) {
+    fn read_services(&mut self, buffer: &[u64], returned: usize, rows: &mut Vec<ServiceRow>) {
         let count = returned.min(buffer.len() * 8 / size_of::<ENUM_SERVICE_STATUS_PROCESSW>());
         // SAFETY: the SCM wrote `returned` entries at the start of the u64-aligned buffer;
         // their string pointers lead into the same buffer.
         let entries = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count) };
+        let names: Vec<String> = entries.iter().map(|entry| unsafe { from_wide_ptr(entry.lpServiceName) }).collect();
+        self.read_configs(&names);
         rows.reserve(count);
-        for entry in entries {
-            let name = unsafe { from_wide_ptr(entry.lpServiceName) };
+        for (entry, name) in entries.iter().zip(names) {
             let display_name = unsafe { from_wide_ptr(entry.lpDisplayName) };
-            let (description, group) = self.config_for(manager, &name);
+            let (description, group) = self.config_cache.get(&name).cloned().unwrap_or_default();
             rows.push(ServiceRow {
                 display_name: if display_name.is_empty() { name.clone() } else { display_name },
                 name,
@@ -134,18 +136,44 @@ impl ServiceRepository {
         }
     }
 
-    fn config_for(&mut self, manager: &ScHandle, service_name: &str) -> (String, String) {
-        let key = service_name.to_lowercase();
-        if let Some(cached) = self.config_cache.get(&key) {
-            return cached.clone();
+    /// Asks about the services that are not known yet, which the first time is all of them. Most of
+    /// that is waiting for the service control manager, and it answers several threads at once.
+    fn read_configs(&mut self, names: &[String]) {
+        let unknown: Vec<&String> = names.iter().filter(|name| !self.config_cache.contains_key(*name)).collect();
+        if unknown.is_empty() {
+            return;
         }
 
-        // One handle serves both queries (each open is an RPC to the service control manager).
-        let service = open_service(manager, service_name, SERVICE_QUERY_CONFIG);
-        let config = if service.is_valid() { (query_description(&service), query_group(&service)) } else { (String::new(), String::new()) };
-        self.config_cache.insert(key, config.clone());
-        config
+        let next = AtomicUsize::new(0);
+        let read = || {
+            let manager = open_manager(SC_MANAGER_CONNECT);
+            let mut found = Vec::new();
+            while manager.is_valid() && let Some(name) = unknown.get(next.fetch_add(1, Ordering::Relaxed)) {
+                found.push((name.to_string(), query_config(&manager, name)));
+            }
+            found
+        };
+        let found = std::thread::scope(|scope| {
+            let helpers = (unknown.len() / CONFIGS_PER_THREAD).min(CONFIG_THREADS - 1);
+            // One that cannot be started leaves its share to the others.
+            let running: Vec<_> = (0..helpers).filter_map(|_| std::thread::Builder::new().name("services".into()).spawn_scoped(scope, read).ok()).collect();
+            let mut found = read();
+            running.into_iter().for_each(|thread| found.extend(thread.join().unwrap_or_default()));
+            found
+        });
+        self.config_cache.extend(found);
     }
+}
+
+/// The most threads that ask for configurations, and how many services make one more worthwhile.
+const CONFIG_THREADS: usize = 6;
+const CONFIGS_PER_THREAD: usize = 16;
+
+/// (description, load-order group), both empty for a service that cannot be opened.
+fn query_config(manager: &ScHandle, service_name: &str) -> (String, String) {
+    // One handle serves both queries (each open is an RPC to the service control manager).
+    let service = open_service(manager, service_name, SERVICE_QUERY_CONFIG);
+    if service.is_valid() { (query_description(&service), query_group(&service)) } else { Default::default() }
 }
 
 /// The most both queries below return. Asking for the size first would take as long as the answer,
@@ -257,6 +285,20 @@ mod tests {
         assert!(cached > 20);
         assert_eq!(repository.list().len(), rows.len());
         assert_eq!(repository.config_cache.len(), cached);
+    }
+
+    #[test]
+    fn several_threads_find_what_one_does() {
+        let rows = ServiceRepository::new().list();
+        assert!(rows.len() / CONFIGS_PER_THREAD > 1, "too few services for a second thread");
+        let manager = open_manager(SC_MANAGER_CONNECT);
+        for row in rows {
+            let alone = query_config(&manager, &row.name);
+            // Both are empty for a service that was removed in between.
+            if alone != Default::default() {
+                assert_eq!((row.description, row.group), alone, "{}", row.name);
+            }
+        }
     }
 
     #[test]
