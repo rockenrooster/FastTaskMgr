@@ -4,6 +4,10 @@ All notable changes to FastTaskMgr are documented here.
 
 ## Unreleased
 
+- Add upcoming user-visible changes here before tagging a release.
+
+## 0.2.0.13 - 2026-12-31
+
 ### Changed
 - The Services page has its list sooner the first time it is opened (after 28 instead of 124 ms with 350 services).
 
