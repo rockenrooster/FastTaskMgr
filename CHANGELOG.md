@@ -6,6 +6,8 @@ All notable changes to FastTaskMgr are documented here.
 
 - Add upcoming user-visible changes here before tagging a release.
 
+## 0.2.0.14 - 2027-01-01
+
 ### Fixed
 - Performance: on a PC with more than one graphics card, such as a laptop with an Intel and an NVIDIA GPU, only one was listed, with the figures of all of them together. Each now has its own graph, memory and temperature.
 
