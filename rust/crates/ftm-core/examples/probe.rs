@@ -149,7 +149,7 @@ fn perf_compare(ticks: u32) {
         println!("    pdh engine types: {}", types.iter().map(|(name, value)| format!("{name} {value:.1}%")).collect::<Vec<_>>().join(", "));
     }
 
-    println!("gpu temperature: {:?}", perf::gpu::query_temperature_celsius());
+    println!("gpu temperatures: {:?}", perf::gpu::query_temperatures_celsius());
     println!("memory spec: {:?}", perf::memory::read_memory_spec());
 }
 
@@ -236,15 +236,15 @@ fn timing() {
         let _ = networks.sample();
     });
     part("gpu (counter set)", &mut || {
-        let _ = (gpu.sample(), gpu.memory());
+        let _ = (gpu.sample(), gpu.memory(None));
     });
     part("gpu (kernel, engine by engine)", &mut || {
-        let _ = (gpu_kernel.sample(), gpu_kernel.memory());
+        let _ = (gpu_kernel.sample(), gpu_kernel.memory(None));
     });
 
     let started = Instant::now();
     for _ in 0..10 {
-        let _ = perf::gpu::query_temperature_celsius();
+        let _ = perf::gpu::query_temperatures_celsius();
     }
     println!("gpu temperature query:            {:>8.3} ms", started.elapsed().as_secs_f64() * 1000.0 / 10.0);
     let started = Instant::now();

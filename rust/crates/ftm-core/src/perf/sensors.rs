@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::disk::MAX_DISK_INDEX;
-use super::gpu::query_temperature_celsius;
+use super::gpu::query_temperatures_celsius;
 use super::storage_health::{self, StorageHealth};
 use crate::win::perflib::{PerfQuery, THERMAL_ZONE_TEMPERATURE};
 
@@ -21,7 +21,8 @@ const DISK_INTERVAL: Duration = Duration::from_secs(10);
 pub struct HardwareReadings {
     pub temperatures_read: bool,
     pub cpu_temperature_celsius: Option<f64>,
-    pub gpu_temperature_celsius: Option<f64>,
+    /// By the LUID of the graphics card.
+    pub gpu_temperatures_celsius: BTreeMap<u64, f64>,
     pub disks_read: bool,
     pub disks: BTreeMap<u32, StorageHealth>,
 }
@@ -159,11 +160,11 @@ fn still_wanted(shared: &Shared, epoch: u64) -> bool {
 
 fn read_temperatures(shared: &Shared, thermal: &mut ThermalSource) {
     let cpu = read_thermal_zone_celsius(thermal);
-    let gpu = query_temperature_celsius();
+    let gpus = query_temperatures_celsius();
     publish(shared, |readings| {
         readings.temperatures_read = true;
         readings.cpu_temperature_celsius = cpu;
-        readings.gpu_temperature_celsius = gpu;
+        readings.gpu_temperatures_celsius = gpus;
     });
 }
 

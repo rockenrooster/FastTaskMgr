@@ -1111,6 +1111,10 @@ fn disk_health_suffix(disk: &DiskSample, readings: &HardwareReadings) -> String 
     temperature_suffix(health.temperature_celsius) + &life
 }
 
+fn gpu_celsius(gpu: &GpuSample, readings: &HardwareReadings) -> Option<f64> {
+    readings.gpu_temperatures_celsius.get(&gpu.luid?).copied()
+}
+
 fn gpu_memory_text(gpu: &GpuSample) -> String {
     if gpu.dedicated_memory_total_bytes > 0 {
         format!("{} / {}", format::bytes(gpu.dedicated_memory_bytes), format::bytes(gpu.dedicated_memory_total_bytes))
@@ -1180,7 +1184,7 @@ fn build_items(sample: &PerfSample, readings: &HardwareReadings) -> Vec<Item> {
             key: gpu.key.clone(),
             name_key: None,
             title: gpu.name.clone(),
-            subtitle: format!("{}%{}  {}", whole(gpu.utilization_percent), temperature_suffix(readings.gpu_temperature_celsius), gpu_memory_text(gpu)),
+            subtitle: format!("{}%{}  {}", whole(gpu.utilization_percent), temperature_suffix(gpu_celsius(gpu, readings)), gpu_memory_text(gpu)),
             color: GPU_COLOR,
             link_speed: 0,
         });
@@ -1318,7 +1322,7 @@ fn build_detail(state: &mut State, sample: &PerfSample, readings: &HardwareReadi
             stat("Utilization", format!("{}%", whole(gpu.utilization_percent))),
             stat("Dedicated memory", gpu_memory_text(gpu)),
             stat("Shared memory", format::bytes(gpu.shared_memory_bytes)),
-            stat("Temperature", if readings.temperatures_read { temperature_text(readings.gpu_temperature_celsius) } else { READING.to_string() }),
+            stat("Temperature", if readings.temperatures_read { temperature_text(gpu_celsius(gpu, readings)) } else { READING.to_string() }),
             stat("Counters", gpu.description.clone()),
         ];
         return;

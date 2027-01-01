@@ -72,6 +72,8 @@ pub struct NetSample {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuSample {
     pub key: String,
+    /// Which graphics card; `None` when the sample is about the whole system.
+    pub luid: Option<u64>,
     pub name: String,
     pub description: String,
     pub utilization_percent: f64,
@@ -209,8 +211,10 @@ impl PerfSampler {
         let disks = self.disks.sample(detailed);
         let networks = self.networks.sample();
         let mut gpus = self.sample_gpus();
-        if let (Some(gpu), Some(last)) = (gpus.first_mut(), last.as_ref().and_then(|last| last.gpus.first())) {
-            (gpu.dedicated_memory_bytes, gpu.shared_memory_bytes) = (last.dedicated_memory_bytes, last.shared_memory_bytes);
+        for gpu in &mut gpus {
+            if let Some(last) = last.as_ref().and_then(|last| last.gpus.iter().find(|last| last.luid == gpu.luid)) {
+                (gpu.dedicated_memory_bytes, gpu.shared_memory_bytes) = (last.dedicated_memory_bytes, last.shared_memory_bytes);
+            }
         }
 
         PerfSample {
@@ -256,31 +260,35 @@ impl PerfSampler {
         sample.process_count = counters.process_count;
         sample.thread_count = counters.thread_count;
         sample.handle_count = counters.handle_count;
-        if let Some(gpu) = sample.gpus.first_mut() {
-            (gpu.dedicated_memory_bytes, gpu.shared_memory_bytes) = self.gpu.memory();
+        for gpu in &mut sample.gpus {
+            (gpu.dedicated_memory_bytes, gpu.shared_memory_bytes) = self.gpu.memory(gpu.luid);
         }
     }
 
-    // One tile for the system, showing the busiest engine type, like the previous builds.
+    // One tile for each graphics card, showing its busiest engine type.
     fn sample_gpus(&mut self) -> Vec<GpuSample> {
         if let Some(Ok((gpu, info))) = self.gpu_opening.take().map(JoinHandle::join) {
             self.gpu = gpu;
             self.gpu_info = info;
         }
-        let reading = self.gpu.sample();
-        if reading.is_none() && self.gpu_info.is_none() {
-            return Vec::new();
-        }
-
-        vec![GpuSample {
-            key: "gpu:0".into(),
-            name: self.gpu_info.as_ref().map_or_else(|| "GPU 0".to_string(), |info| info.name.clone()),
-            description: if reading.is_some() { "Windows GPU counters".into() } else { "Adapter info only".into() },
-            utilization_percent: reading.map_or(0.0, |reading| reading.busiest_percent),
+        let has_engines = self.gpu.sample();
+        let sample = |index: usize, luid: Option<u64>, info: Option<&gpu::GpuInfo>| GpuSample {
+            key: format!("gpu:{index}"),
+            luid,
+            name: info.filter(|info| !info.name.is_empty()).map_or_else(|| format!("GPU {index}"), |info| info.name.clone()),
+            description: if has_engines { "Windows GPU counters".into() } else { "Adapter info only".into() },
+            utilization_percent: self.gpu.busiest_percent(luid),
             dedicated_memory_bytes: 0,
-            dedicated_memory_total_bytes: self.gpu_info.as_ref().map_or(0, |info| info.dedicated_memory_total_bytes),
+            dedicated_memory_total_bytes: info.map_or(0, |info| info.dedicated_memory_total_bytes),
             shared_memory_bytes: 0,
-        }]
+        };
+
+        let mut gpus: Vec<GpuSample> = self.gpu.cards().enumerate().map(|(index, card)| sample(index, Some(card.luid), Some(&card.info))).collect();
+        if gpus.is_empty() && (has_engines || self.gpu_info.is_some()) {
+            // No graphics card, as in many virtual machines: one tile for whatever there is.
+            gpus.push(sample(0, None, self.gpu_info.as_ref()));
+        }
+        gpus
     }
 }
 
@@ -316,7 +324,8 @@ mod tests {
         history.record(&cheap);
         assert_eq!(history.series("cpu").map(Series::len), Some(3));
         assert_eq!((cheap.handle_count, cheap.commit_total_bytes), (sample.handle_count, sample.commit_total_bytes));
-        assert_eq!(cheap.gpus.first().map(|gpu| gpu.dedicated_memory_bytes), sample.gpus.first().map(|gpu| gpu.dedicated_memory_bytes));
+        let gpu_memory = |sample: &PerfSample| sample.gpus.iter().map(|gpu| (gpu.key.clone(), gpu.luid, gpu.dedicated_memory_bytes)).collect::<Vec<_>>();
+        assert_eq!(gpu_memory(&cheap), gpu_memory(&sample));
         assert_eq!((cheap.disks.len(), cheap.networks.len(), cheap.cpu_core_percents.len()), (sample.disks.len(), sample.networks.len(), sample.cpu_core_percents.len()));
 
         // A refresh right after it has no time to measure rates over, but gets the other figures.
